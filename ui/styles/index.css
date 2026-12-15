@@ -466,34 +466,6 @@ button {
 	background: var(--err-soft);
 }
 
-.segmented {
-	display: inline-flex;
-	align-items: center;
-	padding: 2px;
-	gap: 2px;
-	border-radius: var(--radius-sm);
-	border: 1px solid var(--border);
-	background: var(--surface-subtle);
-}
-
-.seg-btn {
-	min-height: 24px;
-	padding: 0 9px;
-	border: 0;
-	border-radius: 4px;
-	background: transparent;
-	color: var(--fg-muted);
-	font-size: 12px;
-	font-weight: 600;
-	white-space: nowrap;
-}
-
-.seg-btn.active {
-	background: var(--surface);
-	color: var(--fg);
-	box-shadow: var(--shadow-sm);
-}
-
 .section-head {
 	display: flex;
 	align-items: center;

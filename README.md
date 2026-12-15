@@ -12,7 +12,7 @@ Offline English → Chinese translator plugin for Antigravity. It translates **c
 
 ### 1. Thinking Summary Translation (`思维链翻译`)
 - Official MCP App Side Panel (`aux_pane`) and full-page dashboard (`global`).
-- Display modes: Chinese only, bilingual, or original English.
+- Bilingual (Chinese + original English) paragraph-by-paragraph display.
 - Step cards with model, timestamp, tool badges, collapsible Markdown rendering.
 - Heading-first priority queue (`high` for titles/headings, `normal` for bodies) and persistent LRU translation cache.
 

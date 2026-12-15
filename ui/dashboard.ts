@@ -12,7 +12,6 @@ import { renderBilingualMarkdown, renderMarkdown } from "./markdown.js";
 declare const __CN_TRANSLATOR_VERSION__: string;
 
 type Tab = "thoughts" | "titles" | "settings";
-type ThoughtMode = "zh" | "bilingual" | "original";
 
 interface BridgeConversation {
   conversationId: string;
@@ -93,7 +92,6 @@ interface DashboardState {
   cacheEntries: number;
   titleSettings: { autoTranslateTitles: boolean };
   thoughtSnapshot?: ThoughtSnapshot;
-  thoughtMode: ThoughtMode;
   expandedTurns: Record<string, boolean>;
   lastKnownLatestTurnId?: string;
   thoughtsLoading: boolean;
@@ -130,7 +128,6 @@ const state: DashboardState = {
   engine: { ready: false },
   cacheEntries: 0,
   titleSettings: { autoTranslateTitles: true },
-  thoughtMode: "zh",
   expandedTurns: {},
   thoughtsLoading: false,
   thoughtsRetranslating: false,
@@ -707,65 +704,37 @@ function renderTabs(): string {
   `;
 }
 
-function renderSection(section: ThoughtSection, mode: ThoughtMode): string {
+function renderSection(section: ThoughtSection): string {
   const hasOriginalHeading = Boolean(section.originalHeading);
   const hasTranslatedHeading = Boolean(section.translatedHeading);
-  const translatedReady = Boolean(section.translatedHeading || section.translatedBody);
-  const originalHtml = `${hasOriginalHeading ? `<div class="thought-original-heading">${esc(section.originalHeading)}</div>` : ""}<div class="thought-original-body">${renderMarkdown(section.originalBody)}</div>`;
-
-  if (mode === "original") {
-    return `
-      <div class="thought-section">
-        ${hasOriginalHeading ? `<div class="thought-heading">${esc(section.originalHeading)}</div>` : ""}
-        <div class="thought-body">${renderMarkdown(section.originalBody)}</div>
-        ${section.state === "error" ? `<div class="section-error">翻译失败：${esc(section.error || "未知错误")}</div>` : ""}
-      </div>
-    `;
+  const headingBlock =
+    hasTranslatedHeading || hasOriginalHeading
+      ? `
+        <div class="bilingual-heading-pair">
+          ${hasTranslatedHeading ? `<div class="thought-heading">${esc(section.translatedHeading)}</div>` : ""}
+          ${hasOriginalHeading && section.originalHeading !== section.translatedHeading ? `<div class="thought-original-heading">${esc(section.originalHeading)}</div>` : ""}
+        </div>
+      `
+      : "";
+  let bodyBlock = "";
+  if (section.translatedBody && section.originalBody) {
+    bodyBlock = renderBilingualMarkdown(section.translatedBody, section.originalBody);
+  } else if (section.translatedBody) {
+    bodyBlock = `<div class="thought-body">${renderMarkdown(section.translatedBody)}</div>`;
+  } else if (section.originalBody) {
+    bodyBlock = `<div class="thought-original-body">${renderMarkdown(section.originalBody)}</div>`;
   }
-
-  if (mode === "bilingual") {
-    const headingBlock =
-      hasTranslatedHeading || hasOriginalHeading
-        ? `
-          <div class="bilingual-heading-pair">
-            ${hasTranslatedHeading ? `<div class="thought-heading">${esc(section.translatedHeading)}</div>` : ""}
-            ${hasOriginalHeading && section.originalHeading !== section.translatedHeading ? `<div class="thought-original-heading">${esc(section.originalHeading)}</div>` : ""}
-          </div>
-        `
-        : "";
-    let bodyBlock = "";
-    if (section.translatedBody && section.originalBody) {
-      bodyBlock = renderBilingualMarkdown(section.translatedBody, section.originalBody);
-    } else if (section.translatedBody) {
-      bodyBlock = `<div class="thought-body">${renderMarkdown(section.translatedBody)}</div>`;
-    } else if (section.originalBody) {
-      bodyBlock = `<div class="thought-original-body">${renderMarkdown(section.originalBody)}</div>`;
-    }
-    return `
-      <div class="thought-section">
-        ${headingBlock}
-        ${section.state === "error" ? `<div class="section-error">翻译失败：${esc(section.error || "未知错误")}</div>` : ""}
-        ${section.state === "translating" ? `<div class="banner warn">翻译中…</div>` : ""}
-        ${bodyBlock}
-      </div>
-    `;
-  }
-
-  // mode === "zh"
-  const heading = hasTranslatedHeading ? section.translatedHeading : section.originalHeading;
-  const body = section.translatedBody || section.originalBody;
   return `
     <div class="thought-section">
-      ${heading ? `<div class="thought-heading">${esc(heading)}</div>` : ""}
-      <div class="thought-body">${renderMarkdown(body)}</div>
-      ${hasTranslatedHeading && hasOriginalHeading && section.translatedHeading !== section.originalHeading ? `<div class="thought-original-heading">原文：${esc(section.originalHeading)}</div>` : ""}
+      ${headingBlock}
       ${section.state === "error" ? `<div class="section-error">翻译失败：${esc(section.error || "未知错误")}</div>` : ""}
-      ${section.state === "translating" ? `<div class="banner warn">本地翻译中，暂显示英文原文…</div>` : ""}
+      ${section.state === "translating" ? `<div class="banner warn">翻译中…</div>` : ""}
+      ${bodyBlock}
     </div>
   `;
 }
 
-function renderThoughtEntry(entry: ThoughtEntry, mode: ThoughtMode): string {
+function renderThoughtEntry(entry: ThoughtEntry): string {
   const toolBadges = entry.toolNames
     .slice(0, 8)
     .map((name) => `<span class="tool-badge">${esc(name)}</span>`)
@@ -781,7 +750,7 @@ function renderThoughtEntry(entry: ThoughtEntry, mode: ThoughtMode): string {
         <span style="flex:1 1 auto"></span>
         ${toolBadges}${moreTools}
       </div>
-      ${entry.sections.map((section) => renderSection(section, mode)).join("")}
+      ${entry.sections.map((section) => renderSection(section)).join("")}
     </article>
   `;
 }
@@ -820,7 +789,6 @@ function isTurnExpanded(turnId: string, latestTurnId: string): boolean {
 
 function renderThoughtTurn(
   turn: ThoughtTurn,
-  mode: ThoughtMode,
   isLatest: boolean,
   expanded: boolean,
 ): string {
@@ -828,7 +796,7 @@ function renderThoughtTurn(
   const promptText = turn.userPrompt?.trim() ? turn.userPrompt.trim() : "（未记录用户提问）";
   const time = turn.userCreatedAt ? ` · ${formatTime(turn.userCreatedAt)}` : "";
   const bodyHtml = expanded
-    ? `<div class="thought-turn-body">${turn.entries.map((entry) => renderThoughtEntry(entry, mode)).join("")}</div>`
+    ? `<div class="thought-turn-body">${turn.entries.map((entry) => renderThoughtEntry(entry)).join("")}</div>`
     : "";
 
   return `
@@ -861,14 +829,7 @@ function renderThoughtsTab(): string {
   const toolbar = `
     <div class="card">
       <div class="toolbar toolbar-between">
-        <div class="segmented" role="group" aria-label="译文显示模式">
-          ${(["zh", "bilingual", "original"] as ThoughtMode[])
-            .map((mode) => {
-              const label = mode === "zh" ? "仅中文" : mode === "bilingual" ? "中英对照" : "原文";
-              return `<button type="button" class="seg-btn ${state.thoughtMode === mode ? "active" : ""}" data-thought-mode="${mode}">${label}</button>`;
-            })
-            .join("")}
-        </div>
+        <span class="pill">中英对照</span>
         <div class="toolbar">
           ${toggleAllBtn}
           <button type="button" class="btn btn-sm" id="refresh-thoughts-btn" ${state.thoughtsLoading ? "disabled" : ""}>刷新</button>
@@ -900,7 +861,7 @@ function renderThoughtsTab(): string {
       .map((turn) => {
         const isLatest = turn.turnId === latestTurnId;
         const expanded = isTurnExpanded(turn.turnId, latestTurnId);
-        return renderThoughtTurn(turn, state.thoughtMode, isLatest, expanded);
+        return renderThoughtTurn(turn, isLatest, expanded);
       })
       .join("");
     bodyHtml = `
@@ -1232,16 +1193,6 @@ function bindEvents(): void {
         if (!state.updateInfo || state.updateInfo.error || isUpdateInfoStale(state.updateInfo)) {
           void checkUpdate(false, true);
         }
-      }
-    });
-  });
-
-  document.querySelectorAll<HTMLButtonElement>("[data-thought-mode]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const mode = btn.dataset.thoughtMode;
-      if (mode === "zh" || mode === "bilingual" || mode === "original") {
-        state.thoughtMode = mode;
-        render();
       }
     });
   });
