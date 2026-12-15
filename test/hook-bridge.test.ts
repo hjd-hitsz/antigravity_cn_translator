@@ -133,4 +133,119 @@ describe("hook-bridge.mjs", () => {
     expect(runHook(env, "")).toEqual({});
     expect(runHook(env, "not-json")).toEqual({});
   });
+
+  it("infers appDataDir from transcriptPath or artifactDirectoryPath when ANTIGRAVITY_APP_DATA_DIR is unset", () => {
+    const env = cleanEnv({
+      CN_TRANSLATOR_DATA_DIR: tempDir,
+      ANTIGRAVITY_LS_ADDRESS: "https://127.0.0.1:44444/",
+      ANTIGRAVITY_CSRF_TOKEN: "hook-token-999",
+    });
+    const bridgeDir = path.join(tempDir, "bridge");
+    const inferredAppDataDir = "/home/tester/.gemini/antigravity";
+
+    const out1 = runHook(env, {
+      hookEventName: "SessionStart",
+      conversationId: "conv-infer-1",
+      transcriptPath: `${inferredAppDataDir}/brain/conv-infer-1/.system_generated/logs/transcript.jsonl`,
+    });
+    expect(out1).toEqual({});
+
+    const saved1 = JSON.parse(fs.readFileSync(path.join(bridgeDir, "conversations", "conv-infer-1.json"), "utf8"));
+    expect(saved1.appDataDir).toBe(inferredAppDataDir);
+    const latest1 = JSON.parse(fs.readFileSync(path.join(bridgeDir, "latest.json"), "utf8"));
+    expect(latest1.appDataDir).toBe(inferredAppDataDir);
+    const runtime1 = JSON.parse(fs.readFileSync(path.join(bridgeDir, "ls-runtime.json"), "utf8"));
+    expect(runtime1).toMatchObject({
+      lsAddress: "https://127.0.0.1:44444",
+      csrfToken: "hook-token-999",
+      appDataDir: inferredAppDataDir,
+      source: "hook",
+    });
+
+    const out2 = runHook(cleanEnv({ CN_TRANSLATOR_DATA_DIR: tempDir }), {
+      hookEventName: "SessionStart",
+      conversationId: "conv-infer-2",
+      artifactDirectoryPath: "/home/tester/.gemini/jetski/brain/conv-infer-2",
+    });
+    expect(out2).toEqual({});
+    const saved2 = JSON.parse(fs.readFileSync(path.join(bridgeDir, "conversations", "conv-infer-2.json"), "utf8"));
+    expect(saved2.appDataDir).toBe("/home/tester/.gemini/jetski");
+  });
+
+  it("supports --sync-runtime CLI for https:// and bare ::1:<port>, hides csrfToken from stdout, and rejects invalid inputs", () => {
+    const secretHttps = "sync-secret-https-777";
+    const dataDir1 = path.join(tempDir, "sync-data-1");
+    const stdout1 = execFileSync("node", [scriptPath, "--sync-runtime", "--data-dir", dataDir1], {
+      env: cleanEnv({
+        ANTIGRAVITY_LS_ADDRESS: "https://localhost:43123/",
+        ANTIGRAVITY_CSRF_TOKEN: secretHttps,
+        ANTIGRAVITY_APP_DATA_DIR: "/tmp/custom-app-data",
+      }),
+      encoding: "utf8",
+    });
+    expect(stdout1).not.toContain(secretHttps);
+    const parsed1 = JSON.parse(stdout1.trim()) as { ok: boolean; lsAddress: string; files: string[] };
+    const runtimePath1 = path.join(dataDir1, "bridge", "ls-runtime.json");
+    expect(parsed1).toEqual({
+      ok: true,
+      lsAddress: "https://localhost:43123",
+      files: [runtimePath1],
+    });
+    const runtime1 = JSON.parse(fs.readFileSync(runtimePath1, "utf8"));
+    expect(runtime1).toMatchObject({
+      lsAddress: "https://localhost:43123",
+      csrfToken: secretHttps,
+      appDataDir: "/tmp/custom-app-data",
+      source: "sync",
+    });
+    if (process.platform !== "win32") {
+      expect(fs.statSync(runtimePath1).mode & 0o777).toBe(0o600);
+    }
+
+    const secretIpv6 = "sync-secret-ipv6-888";
+    const explicitBridgeDir = path.join(tempDir, "explicit-bridge");
+    const stdout2 = execFileSync("node", [scriptPath, "--sync-runtime", `--bridge-dir=${explicitBridgeDir}`], {
+      env: cleanEnv({
+        ANTIGRAVITY_LS_ADDRESS: "::1:43124",
+        ANTIGRAVITY_CSRF_TOKEN: secretIpv6,
+      }),
+      encoding: "utf8",
+    });
+    expect(stdout2).not.toContain(secretIpv6);
+    const runtimePath2 = path.join(explicitBridgeDir, "ls-runtime.json");
+    const parsed2 = JSON.parse(stdout2.trim()) as { ok: boolean; lsAddress: string; files: string[] };
+    expect(parsed2).toEqual({
+      ok: true,
+      lsAddress: "[::1]:43124",
+      files: [runtimePath2],
+    });
+    const runtime2 = JSON.parse(fs.readFileSync(runtimePath2, "utf8"));
+    expect(runtime2).toMatchObject({
+      lsAddress: "[::1]:43124",
+      csrfToken: secretIpv6,
+      source: "sync",
+    });
+    if (process.platform !== "win32") {
+      expect(fs.statSync(runtimePath2).mode & 0o777).toBe(0o600);
+    }
+
+    expect(() =>
+      execFileSync("node", [scriptPath, "--sync-runtime", "--data-dir", dataDir1], {
+        env: cleanEnv(),
+        encoding: "utf8",
+        stdio: "pipe",
+      }),
+    ).toThrow();
+
+    expect(() =>
+      execFileSync("node", [scriptPath, "--sync-runtime", "--data-dir", dataDir1], {
+        env: cleanEnv({
+          ANTIGRAVITY_LS_ADDRESS: "http://192.168.1.10:43125",
+          ANTIGRAVITY_CSRF_TOKEN: "bad-host-token",
+        }),
+        encoding: "utf8",
+        stdio: "pipe",
+      }),
+    ).toThrow();
+  });
 });

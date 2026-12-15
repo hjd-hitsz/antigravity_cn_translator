@@ -4,6 +4,7 @@ export interface BridgeContext {
   conversationId: string;
   transcriptPath?: string;
   artifactDirectoryPath?: string;
+  appDataDir?: string;
   workspacePaths?: string[];
   cwd?: string;
   modelName?: string;
@@ -16,6 +17,8 @@ export interface LsRuntimeInfo {
   lsAddress: string;
   csrfToken: string;
   appDataDir?: string;
+  source?: "env" | "hook" | "daemon-file" | "sync";
+  pid?: number;
   updatedAt: string;
 }
 

@@ -102,6 +102,7 @@ interface DashboardState {
   titles: TitleView[];
   titlesLoading: boolean;
   titlesBusy: boolean;
+  titlesError?: string;
   batchPreview?: BatchResult;
   titleMessage?: { kind: "ok" | "err"; text: string };
   editingTitleCid?: string;
@@ -316,7 +317,10 @@ async function retranslateThoughts(): Promise<void> {
 async function refreshTitles(silent = false): Promise<void> {
   if (state.titlesLoading) return;
   state.titlesLoading = true;
-  if (!silent) render();
+  if (!silent) {
+    state.titlesError = undefined;
+    render();
+  }
   try {
     const result = await callTool<TitleListResult>("titles", {
       action: "list",
@@ -325,11 +329,14 @@ async function refreshTitles(silent = false): Promise<void> {
     });
     state.titles = Array.isArray(result.conversations) ? result.conversations : [];
     if (result.settings) state.titleSettings = result.settings;
+    state.titlesError = undefined;
   } catch (error) {
-    if (!silent) showToast("err", error instanceof Error ? error.message : String(error));
+    const message = error instanceof Error ? error.message : String(error);
+    state.titlesError = message;
+    if (!silent) showToast("err", message);
   } finally {
     state.titlesLoading = false;
-    if (!silent) render();
+    if (!silent || Boolean(state.titlesError)) render();
   }
 }
 
@@ -340,6 +347,7 @@ async function runTitleAction(label: string, work: () => Promise<string>): Promi
   try {
     const message = await work();
     state.titleMessage = { kind: "ok", text: message };
+    state.titlesError = undefined;
   } catch (error) {
     state.titleMessage = {
       kind: "err",
@@ -986,12 +994,24 @@ function renderTitlesTab(): string {
       </div>
       ${state.batchPreview ? `<div class="banner info" style="margin-top:8px">预览：发现 ${state.batchPreview.total} 个待翻译英文标题${state.batchPreview.candidates.length > 0 ? `（${state.batchPreview.candidates.slice(0, 3).map((c) => `「${esc(c.title.slice(0, 40))}」`).join("、")}${state.batchPreview.candidates.length > 3 ? " 等" : ""}）` : ""}</div>` : ""}
       ${state.titleMessage ? `<div class="banner ${state.titleMessage.kind === "ok" ? "ok" : "err"}" style="margin-top:8px">${esc(state.titleMessage.text)}</div>` : ""}
+      ${state.titlesError && state.titlesError !== state.titleMessage?.text ? `<div class="banner err" style="margin-top:8px">${esc(state.titlesError)}</div>` : ""}
     </div>
   `;
 
+  const emptyTitle = state.titlesLoading
+    ? "正在加载对话列表…"
+    : state.titlesError
+      ? "无法连接 Antigravity 会话服务"
+      : "暂无对话记录";
+  const emptyDesc = state.titlesLoading
+    ? "正在读取 ConversationService 对话列表，请稍候。"
+    : state.titlesError
+      ? "请确认 Antigravity 正在运行，然后点击「刷新」重试。"
+      : "当前没有可管理的未归档对话。";
+
   const listHtml =
     state.titles.length === 0
-      ? `<div class="empty-state"><div class="empty-title">${state.titlesLoading ? "正在加载对话列表…" : "暂无对话记录"}</div><div>ConversationService 未返回可管理的对话，请确认 Antigravity 会话服务可用。</div></div>`
+      ? `<div class="empty-state"><div class="empty-title">${emptyTitle}</div><div>${emptyDesc}</div></div>`
       : `<div class="titles-list">${state.titles.map((view) => renderTitleRow(view)).join("")}</div>`;
 
   return `${settingsCard}${actionCard}${listHtml}`;

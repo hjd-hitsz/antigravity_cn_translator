@@ -81,8 +81,48 @@ export function listBridgeContexts(): BridgeContext[] {
   return contexts.sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
 }
 
+export function extractAppDataDirFromBrainPath(filePath?: string): string | undefined {
+  const raw = String(filePath ?? "").trim();
+  if (!raw) return undefined;
+
+  const sep = raw.includes("\\") && !raw.includes("/") ? "\\" : raw.includes("\\") ? "\\" : "/";
+  let prefix = "";
+  let rest = raw;
+
+  const uncMatch = raw.match(/^(?:\\\\|\/\/)([^\\/]+)[\\/]([^\\/]+)(?:[\\/](.*))?$/);
+  if (uncMatch) {
+    prefix = `${sep}${sep}${uncMatch[1]}${sep}${uncMatch[2]}${sep}`;
+    rest = uncMatch[3] ?? "";
+  } else {
+    const driveMatch = raw.match(/^([A-Za-z]:)([\\/])(.*)$/);
+    if (driveMatch) {
+      prefix = `${driveMatch[1]}${sep}`;
+      rest = driveMatch[3] ?? "";
+    } else if (raw.startsWith("/") || raw.startsWith("\\")) {
+      prefix = sep;
+      rest = raw.replace(/^[\\/]+/, "");
+    }
+  }
+
+  const segments = rest.split(/[\\/]+/).filter(Boolean);
+  let brainIdx = -1;
+  for (let i = segments.length - 1; i >= 0; i -= 1) {
+    if (segments[i].toLowerCase() === "brain") {
+      brainIdx = i;
+      break;
+    }
+  }
+  if (brainIdx < 1 || brainIdx >= segments.length - 1) return undefined;
+
+  return `${prefix}${segments.slice(0, brainIdx).join(sep)}`;
+}
+
 export function readLsRuntime(): LsRuntimeInfo | undefined {
   return readJsonFile<LsRuntimeInfo>(getLsRuntimePath());
+}
+
+export function writeLsRuntime(info: LsRuntimeInfo): void {
+  writeAtomicJson(getLsRuntimePath(), info, 0o600);
 }
 
 export function getActiveConversationId(explicit?: string): string | undefined {

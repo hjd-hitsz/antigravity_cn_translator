@@ -21,6 +21,7 @@ Offline English → Chinese translator for Antigravity conversation titles and l
    - `action: "set_custom"` sets a custom title and locks it.
    - `action: "toggle_lock"` locks/unlocks automatic translation for a conversation.
    - `action: "set_auto"` toggles automatic translation of new English titles after each turn.
+   - `ConversationService` credentials are automatically discovered from Antigravity's local daemon files (`~/.gemini/<appDataDir>/daemon/hub_*.json` or `ls_*.json`) and persisted to `ls-runtime.json`. In standalone environments without daemon discovery files, run `node <plugin-root>/scripts/hook-bridge.mjs --sync-runtime` inside an Antigravity terminal to sync credentials.
 
 3. **Inspect thinking translations** (`thoughts` tool)
    - `action: "get"` returns translated `PLANNER_RESPONSE` thinking steps for the active or given `conversationId`.
