@@ -6,7 +6,7 @@ import type {
   UpdateCheckResult,
   UpdateInstallResult,
 } from "../src/types.js";
-import { renderMarkdown } from "./markdown.js";
+import { renderBilingualMarkdown, renderMarkdown } from "./markdown.js";
 
 declare const __CN_TRANSLATOR_VERSION__: string;
 
@@ -699,15 +699,29 @@ function renderSection(section: ThoughtSection, mode: ThoughtMode): string {
   }
 
   if (mode === "bilingual") {
-    const zhPart = translatedReady
-      ? `${hasTranslatedHeading ? `<div class="thought-heading">${esc(section.translatedHeading)}</div>` : ""}${section.translatedBody ? `<div class="thought-body">${renderMarkdown(section.translatedBody)}</div>` : ""}`
-      : "";
+    const headingBlock =
+      hasTranslatedHeading || hasOriginalHeading
+        ? `
+          <div class="bilingual-heading-pair">
+            ${hasTranslatedHeading ? `<div class="thought-heading">${esc(section.translatedHeading)}</div>` : ""}
+            ${hasOriginalHeading && section.originalHeading !== section.translatedHeading ? `<div class="thought-original-heading">${esc(section.originalHeading)}</div>` : ""}
+          </div>
+        `
+        : "";
+    let bodyBlock = "";
+    if (section.translatedBody && section.originalBody) {
+      bodyBlock = renderBilingualMarkdown(section.translatedBody, section.originalBody);
+    } else if (section.translatedBody) {
+      bodyBlock = `<div class="thought-body">${renderMarkdown(section.translatedBody)}</div>`;
+    } else if (section.originalBody) {
+      bodyBlock = `<div class="thought-original-body">${renderMarkdown(section.originalBody)}</div>`;
+    }
     return `
       <div class="thought-section">
-        ${zhPart}
+        ${headingBlock}
         ${section.state === "error" ? `<div class="section-error">翻译失败：${esc(section.error || "未知错误")}</div>` : ""}
         ${section.state === "translating" ? `<div class="banner warn">翻译中…</div>` : ""}
-        ${originalHtml}
+        ${bodyBlock}
       </div>
     `;
   }

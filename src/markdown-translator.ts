@@ -81,7 +81,7 @@ export async function translateMarkdown(
       if (typeof value !== "string" || !value.trim()) {
         throw new Error("翻译结果为空");
       }
-      leaf.translation = value;
+      leaf.translation = value.replace(/\r?\n{2,}/g, "\n");
     });
   }
 
