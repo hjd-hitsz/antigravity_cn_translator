@@ -136,6 +136,7 @@ export interface UpdateCheckResult {
   targetPlatform?: string;
   checkedAt: string;
   cached: boolean;
+  source?: "github-api" | "github-web";
   error?: string;
 }
 
@@ -143,7 +144,7 @@ export interface UpdateInstallResult {
   upgraded: boolean;
   previousVersion: string;
   installedVersion: string;
-  method: "agy-cli" | "direct-swap";
+  method: "agy-cli" | "direct-swap" | "in-place-sync";
   pluginRoot: string;
   releaseTag?: string;
   releaseUrl?: string;

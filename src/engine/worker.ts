@@ -32,6 +32,7 @@ function send(message: unknown): void {
 function enqueue(message: WorkerRequest): void {
   if (message.action === "close") {
     closing = true;
+    queue.length = 0;
     void drain();
     return;
   }

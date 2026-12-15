@@ -10,7 +10,9 @@ import {
   checkForUpdate,
   compareSemver,
   getTargetPlatform,
+  inPlaceSyncPluginDir,
   installUpdate,
+  listSha256SumEntries,
   parseSha256Sums,
   requiredPluginFiles,
   resetUpdaterStateForTest,
@@ -189,13 +191,23 @@ describe("update check and install flow", () => {
       "CN_TRANSLATOR_DATA_DIR",
       "CN_TRANSLATOR_BRIDGE_DIR",
       "CN_TRANSLATOR_UPDATE_API_BASE",
+      "CN_TRANSLATOR_UPDATE_WEB_BASE",
+      "CN_TRANSLATOR_UPDATE_PROXY",
+      "CN_TRANSLATOR_AGY_BIN",
       "CN_TRANSLATOR_DISABLE_AGY_CLI",
+      "GITHUB_TOKEN",
+      "GH_TOKEN",
     ]) {
       savedEnv[key] = process.env[key];
     }
     process.env.CN_TRANSLATOR_DATA_DIR = path.join(tempDir, "data");
     process.env.CN_TRANSLATOR_BRIDGE_DIR = path.join(tempDir, "data", "bridge");
     process.env.CN_TRANSLATOR_DISABLE_AGY_CLI = "1";
+    delete process.env.CN_TRANSLATOR_UPDATE_WEB_BASE;
+    delete process.env.CN_TRANSLATOR_UPDATE_PROXY;
+    delete process.env.CN_TRANSLATOR_AGY_BIN;
+    delete process.env.GITHUB_TOKEN;
+    delete process.env.GH_TOKEN;
     resetUpdaterStateForTest();
   });
 
@@ -372,5 +384,294 @@ describe("update check and install flow", () => {
     } finally {
       await server.close();
     }
+  });
+
+  it("falls back to GitHub web releases on API 403 rate limit and completes installUpdate", async () => {
+    const pluginRoot = setupPluginRoot("0.1.0", "original");
+    const archive = buildArchiveTarGz("0.2.0", "web-upgraded");
+    const repo = "hjd-hitsz/antigravity_cn_translator";
+
+    const apiServer = await startMockReleaseServer((_req, res) => {
+      res.statusCode = 403;
+      res.setHeader("x-ratelimit-remaining", "0");
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ message: "API rate limit exceeded" }));
+    });
+
+    const webServer = await startMockReleaseServer((req, res) => {
+      const url = req.url || "/";
+      if (url === `/${repo}/releases/latest`) {
+        res.statusCode = 302;
+        res.setHeader("Location", `/${repo}/releases/tag/v0.2.0`);
+        res.end();
+        return;
+      }
+      if (url === `/${repo}/releases/download/v0.2.0/SHA256SUMS.txt`) {
+        res.setHeader("Content-Type", "text/plain");
+        res.end(`${archive.sha256}  ${archive.name}\n`);
+        return;
+      }
+      if (url === `/${repo}/releases.atom`) {
+        res.setHeader("Content-Type", "application/atom+xml");
+        res.end(`<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <title>v0.2.0</title>
+    <updated>2026-12-15T12:00:00Z</updated>
+    <link rel="alternate" type="text/html" href="${webServer.baseUrl}/${repo}/releases/tag/v0.2.0"/>
+    <content type="html">&lt;ul&gt;&lt;li&gt;Fallback release note&lt;/li&gt;&lt;/ul&gt;</content>
+  </entry>
+</feed>`);
+        return;
+      }
+      if (url === `/${repo}/releases/download/v0.2.0/${archive.name}`) {
+        res.setHeader("Content-Length", String(archive.buf.length));
+        res.end(archive.buf);
+        return;
+      }
+      res.statusCode = 404;
+      res.end("not found");
+    });
+
+    try {
+      process.env.CN_TRANSLATOR_UPDATE_API_BASE = apiServer.baseUrl;
+      process.env.CN_TRANSLATOR_UPDATE_WEB_BASE = webServer.baseUrl;
+      const check = await checkForUpdate({ force: true, runningVersion: "0.1.0" });
+      expect(check.error).toBeUndefined();
+      expect(check.hasUpdate).toBe(true);
+      expect(check.latestVersion).toBe("0.2.0");
+      expect(check.source).toBe("github-web");
+      expect(check.releaseName).toBe("v0.2.0");
+      expect(check.releaseNotes).toContain("Fallback release note");
+      expect(check.assetName).toBe(archive.name);
+      expect(listSha256SumEntries(`${archive.sha256}  ${archive.name}`)).toHaveLength(1);
+
+      const res = await installUpdate({ runningVersion: "0.1.0" });
+      expect(res.upgraded).toBe(true);
+      expect(res.installedVersion).toBe("0.2.0");
+      expect(fs.readFileSync(path.join(pluginRoot, "dist", "mcp-server.mjs"), "utf8")).toContain("web-upgraded");
+    } finally {
+      await apiServer.close();
+      await webServer.close();
+    }
+  });
+
+  it("retries API check without Authorization header when GITHUB_TOKEN returns 401", async () => {
+    setupPluginRoot("0.1.0", "original");
+    const archive = buildArchiveTarGz("0.2.0", "token-retry");
+    const seenAuth: Array<string | undefined> = [];
+
+    const server = await startMockReleaseServer((req, res) => {
+      if (req.url === "/repos/hjd-hitsz/antigravity_cn_translator/releases/latest") {
+        const auth = typeof req.headers.authorization === "string" ? req.headers.authorization : undefined;
+        seenAuth.push(auth);
+        if (auth) {
+          res.statusCode = 401;
+          res.end(JSON.stringify({ message: "Bad credentials" }));
+          return;
+        }
+        res.setHeader("Content-Type", "application/json");
+        res.end(
+          JSON.stringify({
+            tag_name: "v0.2.0",
+            assets: [
+              { name: archive.name, browser_download_url: `${server.baseUrl}/download/${archive.name}` },
+              { name: "SHA256SUMS.txt", browser_download_url: `${server.baseUrl}/download/SHA256SUMS.txt` },
+            ],
+          }),
+        );
+        return;
+      }
+      res.statusCode = 404;
+      res.end("not found");
+    });
+
+    try {
+      process.env.CN_TRANSLATOR_UPDATE_API_BASE = server.baseUrl;
+      process.env.GITHUB_TOKEN = "ghp_stale_test_token";
+      const check = await checkForUpdate({ force: true, runningVersion: "0.1.0" });
+      expect(check.error).toBeUndefined();
+      expect(check.hasUpdate).toBe(true);
+      expect(check.latestVersion).toBe("0.2.0");
+      expect(check.source).toBe("github-api");
+      expect(seenAuth).toEqual(["Bearer ghp_stale_test_token", undefined]);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("resumes interrupted archive download using HTTP Range 206 and passes SHA-256 verification", async () => {
+    const pluginRoot = setupPluginRoot("0.1.0", "original");
+    const archive = buildArchiveTarGz("0.2.0", "resumed-ok");
+    const splitPoint = Math.floor(archive.buf.length / 2);
+    let downloadCalls = 0;
+
+    const server = await startMockReleaseServer((req, res) => {
+      const url = req.url || "/";
+      if (url === "/repos/hjd-hitsz/antigravity_cn_translator/releases/latest") {
+        res.setHeader("Content-Type", "application/json");
+        res.end(
+          JSON.stringify({
+            tag_name: "v0.2.0",
+            assets: [
+              {
+                name: archive.name,
+                browser_download_url: `${server.baseUrl}/download/${archive.name}`,
+                size: archive.buf.length,
+              },
+              { name: "SHA256SUMS.txt", browser_download_url: `${server.baseUrl}/download/SHA256SUMS.txt` },
+            ],
+          }),
+        );
+        return;
+      }
+      if (url === "/download/SHA256SUMS.txt") {
+        res.end(`${archive.sha256}  ${archive.name}\n`);
+        return;
+      }
+      if (url === `/download/${archive.name}`) {
+        downloadCalls += 1;
+        const rangeHeader = typeof req.headers.range === "string" ? req.headers.range : "";
+        if (downloadCalls === 1) {
+          res.statusCode = 200;
+          res.setHeader("Content-Length", String(archive.buf.length));
+          res.write(archive.buf.subarray(0, splitPoint));
+          setTimeout(() => {
+            res.socket?.destroy();
+          }, 20);
+          return;
+        }
+        const match = rangeHeader.match(/^bytes=(\d+)-$/);
+        if (!match) {
+          res.statusCode = 400;
+          res.end("expected Range header");
+          return;
+        }
+        const start = Number.parseInt(match[1]!, 10);
+        const rest = archive.buf.subarray(start);
+        res.statusCode = 206;
+        res.setHeader("Content-Range", `bytes ${start}-${archive.buf.length - 1}/${archive.buf.length}`);
+        res.setHeader("Content-Length", String(rest.length));
+        res.end(rest);
+        return;
+      }
+      res.statusCode = 404;
+      res.end("not found");
+    });
+
+    try {
+      process.env.CN_TRANSLATOR_UPDATE_API_BASE = server.baseUrl;
+      const result = await installUpdate({ runningVersion: "0.1.0" });
+      expect(downloadCalls).toBe(2);
+      expect(result.upgraded).toBe(true);
+      expect(result.installedVersion).toBe("0.2.0");
+      expect(fs.readFileSync(path.join(pluginRoot, "dist", "mcp-server.mjs"), "utf8")).toContain("resumed-ok");
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("invokes beforeInstall and falls back to direct-swap when agy CLI install fails", async () => {
+    const pluginRoot = setupPluginRoot("0.1.0", "original");
+    const archive = buildArchiveTarGz("0.2.0", "agy-fallback");
+
+    const fakeBinDir = path.join(tempDir, "fake-bin");
+    fs.mkdirSync(fakeBinDir, { recursive: true });
+    let fakeAgyPath: string;
+    if (process.platform === "win32") {
+      fakeAgyPath = path.join(fakeBinDir, "agy.cmd");
+      fs.writeFileSync(
+        fakeAgyPath,
+        `@echo off\r\nif "%1"=="--version" exit /b 0\r\nexit /b 1\r\n`,
+        "utf8",
+      );
+    } else {
+      fakeAgyPath = path.join(fakeBinDir, "agy");
+      fs.writeFileSync(
+        fakeAgyPath,
+        `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "agy 1.0.0"; exit 0; fi\nexit 1\n`,
+        "utf8",
+      );
+      fs.chmodSync(fakeAgyPath, 0o755);
+    }
+
+    const server = await startMockReleaseServer((req, res) => {
+      const url = req.url || "/";
+      if (url === "/repos/hjd-hitsz/antigravity_cn_translator/releases/latest") {
+        res.setHeader("Content-Type", "application/json");
+        res.end(
+          JSON.stringify({
+            tag_name: "v0.2.0",
+            assets: [
+              { name: archive.name, browser_download_url: `${server.baseUrl}/download/${archive.name}` },
+              { name: "SHA256SUMS.txt", browser_download_url: `${server.baseUrl}/download/SHA256SUMS.txt` },
+            ],
+          }),
+        );
+        return;
+      }
+      if (url === "/download/SHA256SUMS.txt") {
+        res.end(`${archive.sha256}  ${archive.name}\n`);
+        return;
+      }
+      if (url === `/download/${archive.name}`) {
+        res.end(archive.buf);
+        return;
+      }
+      res.statusCode = 404;
+      res.end("not found");
+    });
+
+    try {
+      delete process.env.CN_TRANSLATOR_DISABLE_AGY_CLI;
+      process.env.CN_TRANSLATOR_AGY_BIN = fakeAgyPath;
+      process.env.CN_TRANSLATOR_UPDATE_API_BASE = server.baseUrl;
+
+      let versionDuringBeforeInstall: string | undefined;
+      const result = await installUpdate({
+        runningVersion: "0.1.0",
+        beforeInstall: () => {
+          versionDuringBeforeInstall = JSON.parse(
+            fs.readFileSync(path.join(pluginRoot, "plugin.json"), "utf8"),
+          ).version;
+        },
+      });
+      expect(versionDuringBeforeInstall).toBe("0.1.0");
+      expect(result.upgraded).toBe(true);
+      expect(result.method).toBe("direct-swap");
+      expect(result.installedVersion).toBe("0.2.0");
+      expect(fs.readFileSync(path.join(pluginRoot, "dist", "mcp-server.mjs"), "utf8")).toContain("agy-fallback");
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("inPlaceSyncPluginDir skips unchanged files, updates changed files, removes obsolete files, and refuses .git", () => {
+    const srcDir = path.join(tempDir, "sync-src");
+    const destDir = path.join(tempDir, "sync-dest");
+    createValidPluginFiles(srcDir, "0.2.0", "new-code");
+    createValidPluginFiles(destDir, "0.1.0", "old-code");
+
+    const encoderRel = path.join("weights", "edge-en-zh", "model", "encoder.onnx");
+    const unchangedTarget = path.join(destDir, encoderRel);
+    const pastTime = new Date("2020-01-01T00:00:00Z");
+    fs.utimesSync(unchangedTarget, pastTime, pastTime);
+    const statBefore = fs.statSync(unchangedTarget);
+
+    const obsoleteDir = path.join(destDir, "obsolete-dir");
+    fs.mkdirSync(obsoleteDir, { recursive: true });
+    fs.writeFileSync(path.join(obsoleteDir, "stale.txt"), "remove me");
+
+    inPlaceSyncPluginDir(srcDir, destDir);
+
+    const statAfter = fs.statSync(unchangedTarget);
+    expect(statAfter.ino).toBe(statBefore.ino);
+    expect(statAfter.mtimeMs).toBe(statBefore.mtimeMs);
+    expect(fs.readFileSync(path.join(destDir, "dist", "mcp-server.mjs"), "utf8")).toContain("new-code");
+    expect(JSON.parse(fs.readFileSync(path.join(destDir, "plugin.json"), "utf8")).version).toBe("0.2.0");
+    expect(fs.existsSync(obsoleteDir)).toBe(false);
+
+    fs.mkdirSync(path.join(destDir, ".git"), { recursive: true });
+    expect(() => inPlaceSyncPluginDir(srcDir, destDir)).toThrow(/Git repository/i);
   });
 });

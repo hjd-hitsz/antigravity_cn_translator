@@ -58,6 +58,9 @@ function formatUpdateCheckText(res: UpdateCheckResult): string {
   else if (res.hasUpdate) {
     lines.push(`发现新版本：v${res.latestVersion}`);
     if (res.assetName) lines.push(`发行包：${res.assetName}`);
+    if (!res.assetUrl || !res.sha256Url) {
+      lines.push("注意：当前平台的发行包或 SHA256SUMS.txt 暂未就绪（可能正在构建发布中，请稍后重新检查）。");
+    }
     lines.push(`自动安装：${res.canAutoInstall ? "可用" : res.cannotInstallReason || "不可用"}`);
   } else if (res.latestVersion) {
     lines.push(`已是最新版本（v${res.latestVersion}）。`);
@@ -411,6 +414,7 @@ server.registerTool(
         : undefined;
     const res = await installUpdate({
       force,
+      beforeInstall: () => engine.stop(),
       signal: extra.signal,
       onProgress,
     });

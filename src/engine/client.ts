@@ -31,6 +31,7 @@ export interface TranslationEngine {
   prepare(): Promise<EnginePrepareResult>;
   translate(texts: string[], opts?: TranslateOptions): Promise<string[]>;
   restart(): Promise<EngineStatus>;
+  stop?(): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -204,6 +205,60 @@ export class TranslationEngineClient implements TranslationEngine {
     if (this.adapter) return this.adapter.restart();
     await this.killWorker();
     return this.status();
+  }
+
+  async stop(): Promise<void> {
+    if (this.adapter) {
+      await this.adapter.stop?.();
+      return;
+    }
+    const child = this.worker;
+    if (!child) return;
+    this.worker = undefined;
+    this.failAll(new Error("翻译引擎已暂停以执行更新"));
+    if (child.exitCode !== null || child.signalCode) return;
+    try {
+      if (child.connected) child.send({ action: "close" });
+    } catch {
+      // ignore
+    }
+    await new Promise<void>((resolve) => {
+      let termTimer: ReturnType<typeof setTimeout> | undefined;
+      let killTimer: ReturnType<typeof setTimeout> | undefined;
+      const cleanup = () => {
+        if (termTimer) clearTimeout(termTimer);
+        if (killTimer) clearTimeout(killTimer);
+      };
+      const onExit = () => {
+        cleanup();
+        resolve();
+      };
+      child.once("exit", onExit);
+      if (child.exitCode !== null || child.signalCode) {
+        child.removeListener("exit", onExit);
+        cleanup();
+        resolve();
+        return;
+      }
+      termTimer = setTimeout(() => {
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          // ignore
+        }
+      }, 600);
+      termTimer.unref?.();
+      killTimer = setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+        cleanup();
+        resolve();
+      }, 1500);
+      killTimer.unref?.();
+    });
   }
 
   private async killWorker(): Promise<void> {

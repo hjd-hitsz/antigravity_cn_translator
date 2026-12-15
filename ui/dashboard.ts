@@ -527,6 +527,13 @@ async function testTranslate(): Promise<void> {
   }
 }
 
+function isUpdateInfoStale(info?: UpdateCheckResult): boolean {
+  if (!info?.checkedAt) return true;
+  const ts = Date.parse(info.checkedAt);
+  if (!Number.isFinite(ts)) return true;
+  return Date.now() - ts > 60_000;
+}
+
 async function checkUpdate(force = false, silent = false): Promise<void> {
   if (state.checkingUpdate || state.installingUpdate) return;
   state.checkingUpdate = true;
@@ -537,23 +544,24 @@ async function checkUpdate(force = false, silent = false): Promise<void> {
   render();
   try {
     const res = await callTool<UpdateCheckResult>("update", { action: "check", force });
+    if (res.currentVersion) state.version = res.currentVersion;
     state.updateInfo = res;
     if (!silent && res.error) showToast("err", res.error);
   } catch (error) {
-    if (!silent) {
-      state.updateInfo = {
-        currentVersion: state.version,
-        onDiskVersion: state.version,
-        hasUpdate: false,
-        repo: "hjd-hitsz/antigravity_cn_translator",
-        pluginRoot: "",
-        installKind: "unknown",
-        canAutoInstall: false,
-        checkedAt: new Date().toISOString(),
-        cached: false,
-        error: error instanceof Error ? error.message : String(error),
-      };
-    }
+    const msg = error instanceof Error ? error.message : String(error);
+    state.updateInfo = {
+      currentVersion: state.version,
+      onDiskVersion: state.version,
+      hasUpdate: false,
+      repo: "hjd-hitsz/antigravity_cn_translator",
+      pluginRoot: "",
+      installKind: "unknown",
+      canAutoInstall: false,
+      checkedAt: new Date().toISOString(),
+      cached: false,
+      error: msg,
+    };
+    if (!silent) showToast("err", msg);
   } finally {
     state.checkingUpdate = false;
     render();
@@ -572,9 +580,9 @@ async function runUpgrade(): Promise<void> {
     const res = await app.callServerTool(
       { name: "update", arguments: { action: "install" } },
       {
-        timeout: 8 * 60 * 1000,
+        timeout: 12 * 60 * 1000,
         resetTimeoutOnProgress: true,
-        maxTotalTimeout: 10 * 60 * 1000,
+        maxTotalTimeout: 15 * 60 * 1000,
         onprogress: (progress: { progress?: number; total?: number; message?: string }) => {
           if (typeof progress.progress === "number") {
             const total = typeof progress.total === "number" && progress.total > 0 ? progress.total : 100;
@@ -653,13 +661,16 @@ function renderTopbar(): string {
 
   const hasUpdate = Boolean(state.updateInfo?.hasUpdate);
   const pillClass = hasUpdate ? "has-update" : "";
-  const pillText = hasUpdate
-    ? `有新版本 v${state.updateInfo?.latestVersion || ""}`
-    : state.checkingUpdate
-      ? "检查更新中…"
+  const pillText = state.checkingUpdate
+    ? "检查更新中…"
+    : hasUpdate
+      ? `有新版本 v${state.updateInfo?.latestVersion || ""}`
       : state.updateInfo?.pendingRestartVersion
         ? `v${state.updateInfo.pendingRestartVersion} 待重启`
-        : "检查更新";
+        : state.updateInfo?.error
+          ? "更新检查失败"
+          : "检查更新";
+  const pillTitle = state.updateInfo?.error ? ` title="${esc(state.updateInfo.error)}"` : "";
 
   return `
     <header class="topbar">
@@ -671,7 +682,7 @@ function renderTopbar(): string {
       ${engineBadge()}
       <div class="topbar-spacer"></div>
       ${selectHtml}
-      <button type="button" id="update-pill" class="update-pill ${pillClass}">${esc(pillText)}</button>
+      <button type="button" id="update-pill" class="update-pill ${pillClass}"${pillTitle}>${esc(pillText)}</button>
     </header>
   `;
 }
@@ -1060,24 +1071,31 @@ function renderSettingsTab(): string {
   `;
 
   const u = state.updateInfo;
+  const canAutoInstallReady = Boolean(u?.hasUpdate && u.canAutoInstall && u.assetUrl && u.sha256Url);
+  const missingAssetsNotice = Boolean(u?.hasUpdate && u.canAutoInstall && (!u.assetUrl || !u.sha256Url));
+  const settingsInstalledVersion = state.installResult?.installedVersion || u?.pendingRestartVersion;
   const updateCard = `
     <div class="card">
       <div class="section-head">
         <h2 class="section-title">插件更新</h2>
-        <button type="button" class="btn btn-sm" id="check-update-btn" ${state.checkingUpdate ? "disabled" : ""}>${state.checkingUpdate ? "检查中…" : "检查更新"}</button>
+        <button type="button" class="btn btn-sm" id="check-update-btn" ${state.checkingUpdate || state.installingUpdate ? "disabled" : ""}>${state.checkingUpdate ? "检查中…" : "检查更新"}</button>
       </div>
       <div class="kv-grid">
         <span class="kv-key">当前版本</span><span class="kv-val mono">v${esc(state.version)}</span>
         <span class="kv-key">目标平台</span><span class="kv-val mono">${esc(u?.targetPlatform || e.platform || "unknown")}</span>
         <span class="kv-key">最新版本</span><span class="kv-val mono">${u?.latestVersion ? `v${esc(u.latestVersion)}` : "—"}</span>
         <span class="kv-key">仓库</span><span class="kv-val mono">${esc(u?.repo || "hjd-hitsz/antigravity_cn_translator")}</span>
+        <span class="kv-key">上次检查</span><span class="kv-val mono">${u?.checkedAt ? esc(formatTime(u.checkedAt)) : "—"}</span>
       </div>
       ${u?.error ? `<div class="banner err" style="margin-top:8px">${esc(u.error)}</div>` : ""}
       ${state.installResult?.upgraded ? `<div class="banner ok" style="margin-top:8px">已升级到 v${esc(state.installResult.installedVersion)}（${esc(state.installResult.method)}）。${esc(state.installResult.restartHint)}</div>` : ""}
       ${u?.pendingRestartVersion && !state.installResult ? `<div class="banner ok" style="margin-top:8px">已安装 v${esc(u.pendingRestartVersion)}，重启 MCP 服务后生效。</div>` : ""}
+      ${!state.checkingUpdate && u && !u.error && !u.hasUpdate && !settingsInstalledVersion && u.latestVersion ? `<div class="banner ok" style="margin-top:8px">当前已是最新版本（v${esc(u.latestVersion)}）。</div>` : ""}
+      ${u?.hasUpdate && !u.canAutoInstall ? `<div class="banner warn" style="margin-top:8px">${esc(u.cannotInstallReason || "当前安装方式不支持页内自动升级，请手动安装发行包。")}</div>` : ""}
+      ${missingAssetsNotice ? `<div class="banner warn" style="margin-top:8px">检测到新版本 v${esc(u?.latestVersion || "")}，但当前平台（${esc(u?.targetPlatform || e.platform || "unknown")}）发行包或校验文件尚未就绪，请稍后重新检查或前往发行页查看。</div>` : ""}
       ${u?.releaseNotes ? `<pre class="release-notes" style="margin-top:8px">${esc(u.releaseNotes)}</pre>` : ""}
       <div class="toolbar" style="margin-top:10px">
-        ${u?.hasUpdate && u.canAutoInstall ? `<button type="button" class="btn btn-sm btn-primary" id="open-update-modal-btn">升级到 v${esc(u.latestVersion || "")}</button>` : ""}
+        ${canAutoInstallReady ? `<button type="button" class="btn btn-sm btn-primary" id="open-update-modal-btn">升级到 v${esc(u?.latestVersion || "")}</button>` : ""}
         ${u?.releaseUrl ? `<button type="button" class="btn btn-sm" id="release-link-btn-2">打开发行页</button>` : ""}
         <button type="button" class="btn btn-sm btn-ghost" id="open-update-details-btn">更新详情</button>
       </div>
@@ -1090,7 +1108,8 @@ function renderSettingsTab(): string {
 function renderUpdateModal(): string {
   if (!state.updateDrawerOpen && !state.installingUpdate) return "";
   const u = state.updateInfo;
-  const canInstall = Boolean(u?.hasUpdate && u.canAutoInstall);
+  const canInstall = Boolean(u?.hasUpdate && u.canAutoInstall && u.assetUrl && u.sha256Url);
+  const missingAssetsNotice = Boolean(u?.hasUpdate && u.canAutoInstall && (!u.assetUrl || !u.sha256Url));
   const notes = u?.releaseNotes
     ? `<pre class="release-notes">${esc(u.releaseNotes)}</pre>`
     : "";
@@ -1110,10 +1129,13 @@ function renderUpdateModal(): string {
           <span class="kv-key">最新版本</span><span class="kv-val mono">${u?.latestVersion ? `v${esc(u.latestVersion)}` : "—"}</span>
           <span class="kv-key">发行包</span><span class="kv-val mono">${esc(u?.assetName || "—")}</span>
           <span class="kv-key">仓库</span><span class="kv-val mono">${esc(u?.repo || "hjd-hitsz/antigravity_cn_translator")}</span>
+          <span class="kv-key">上次检查</span><span class="kv-val mono">${u?.checkedAt ? esc(formatTime(u.checkedAt)) : "—"}</span>
         </div>
+        ${state.checkingUpdate ? `<div class="banner info">正在检查 GitHub 最新版本…</div>` : ""}
         ${u?.error ? `<div class="banner err">${esc(u.error)}</div>` : ""}
         ${state.installError ? `<div class="banner err">升级失败：${esc(state.installError)}</div>` : ""}
         ${installedVersion && !state.installingUpdate ? `<div class="banner ok">已${state.installResult?.upgraded ? "升级" : "安装"}到 v${esc(installedVersion)}。${esc(state.installResult?.restartHint || "请重启 MCP 服务以加载新版本。")}</div>` : ""}
+        ${!state.checkingUpdate && u && !u.error && !u.hasUpdate && !installedVersion && u.latestVersion ? `<div class="banner ok">当前已是最新版本（v${esc(u.latestVersion)}）。</div>` : ""}
         ${state.installingUpdate ? `
           <div class="banner info">${esc(state.installProgressMessage || "正在升级…")}</div>
           <div class="progress-track"><div class="progress-fill" style="width:${state.installProgressPct}%"></div></div>
@@ -1121,9 +1143,11 @@ function renderUpdateModal(): string {
         ` : ""}
         ${notes}
         ${u?.hasUpdate && !state.installingUpdate && !u.canAutoInstall ? `<div class="banner warn">${esc(u.cannotInstallReason || "当前安装方式不支持页内自动升级，请手动安装发行包。")}</div>` : ""}
+        ${missingAssetsNotice && !state.installingUpdate ? `<div class="banner warn">检测到新版本 v${esc(u?.latestVersion || "")}，但当前平台发行包或 SHA256SUMS.txt 暂未就绪，请稍后重新检查或前往发行页下载。</div>` : ""}
         <div class="toolbar">
           ${canInstall && !state.installingUpdate ? `<button type="button" class="btn btn-sm btn-primary" id="upgrade-now-btn">${state.installResult ? "重新安装" : `立即升级到 v${esc(u?.latestVersion || "")}`}</button>` : ""}
           ${state.installError && !state.installingUpdate ? `<button type="button" class="btn btn-sm btn-primary" id="upgrade-retry-btn">重试升级</button>` : ""}
+          <button type="button" class="btn btn-sm" id="modal-recheck-btn" ${state.checkingUpdate || state.installingUpdate ? "disabled" : ""}>${state.checkingUpdate ? "检查中…" : "重新检查"}</button>
           ${u?.releaseUrl ? `<button type="button" class="btn btn-sm" id="release-link-btn">打开发行页</button>` : ""}
           <button type="button" class="btn btn-sm btn-ghost" id="update-modal-close-2">关闭</button>
         </div>
@@ -1191,7 +1215,9 @@ function bindEvents(): void {
   $<HTMLButtonElement>("#update-pill")?.addEventListener("click", () => {
     state.updateDrawerOpen = true;
     render();
-    if (!state.updateInfo) void checkUpdate(false, false);
+    if (!state.updateInfo || state.updateInfo.error || !state.updateInfo.hasUpdate) {
+      void checkUpdate(true, false);
+    }
   });
 
   document.querySelectorAll<HTMLButtonElement>("[data-tab]").forEach((btn) => {
@@ -1201,7 +1227,12 @@ function bindEvents(): void {
       state.tab = tab;
       render();
       if (tab === "titles") void refreshTitles();
-      if (tab === "settings") void refreshEngine();
+      if (tab === "settings") {
+        void refreshEngine();
+        if (!state.updateInfo || state.updateInfo.error || isUpdateInfoStale(state.updateInfo)) {
+          void checkUpdate(false, true);
+        }
+      }
     });
   });
 
@@ -1308,6 +1339,7 @@ function bindEvents(): void {
   $<HTMLButtonElement>("#test-translate-btn")?.addEventListener("click", () => void testTranslate());
 
   $<HTMLButtonElement>("#check-update-btn")?.addEventListener("click", () => void checkUpdate(true, false));
+  $<HTMLButtonElement>("#modal-recheck-btn")?.addEventListener("click", () => void checkUpdate(true, false));
   $<HTMLButtonElement>("#open-update-modal-btn")?.addEventListener("click", () => {
     state.updateDrawerOpen = true;
     render();
@@ -1361,6 +1393,9 @@ void (async () => {
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
       void refreshThoughts(true);
+      if (!state.updateInfo || state.updateInfo.error || isUpdateInfoStale(state.updateInfo)) {
+        void checkUpdate(false, true);
+      }
     }
   });
 
@@ -1374,9 +1409,8 @@ void (async () => {
     return;
   }
 
-  await Promise.allSettled([refreshEngine(), refreshTitles(true), refreshThoughts()]);
+  await Promise.allSettled([refreshEngine(), refreshTitles(true), checkUpdate(false, true), refreshThoughts()]);
   render();
-  void checkUpdate(false, true);
 
   window.setInterval(() => {
     if (state.tab === "thoughts" && document.visibilityState === "visible") {
