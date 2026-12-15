@@ -78,9 +78,10 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${{ github.ref_name }}"
+          REPO="${{ github.repository }}"
           ASSETS="dist-artifacts/antigravity-cn-translator-v*-*.tar.gz SHA256SUMS.txt"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" $ASSETS --clobber
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" $ASSETS --repo "$REPO" --clobber
           else
-            gh release create "$TAG" $ASSETS --title "$TAG" --generate-notes
+            gh release create "$TAG" $ASSETS --repo "$REPO" --title "$TAG" --generate-notes
           fi
