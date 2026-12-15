@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import * as esbuild from "esbuild";
 
@@ -50,11 +51,30 @@ function compileTokenizer() {
       console.log("Built bin/tokenizer-win32-x64.exe via CC");
       return;
     }
+    try {
+      execFileSync("cl", ["/nologo", "/O2", "/W3", source, `/Fe:${output}`, `/Fo:${obj}`], { stdio: "inherit" });
+      fs.rmSync(obj, { force: true });
+      console.log("Built bin/tokenizer-win32-x64.exe via MSVC (PATH)");
+      return;
+    } catch {
+      // cl not on PATH yet; fall back to vcvars64.bat
+    }
     const vcvars = findVcvars64();
     if (vcvars) {
-      const command = `call "${vcvars}" && cl /nologo /O2 /W3 "${source}" /Fe:"${output}" /Fo:"${obj}"`;
-      execFileSync("cmd", ["/d", "/s", "/c", command], { stdio: "inherit" });
-      fs.rmSync(obj, { force: true });
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cn-translator-msvc-"));
+      const batchPath = path.join(tmpDir, "build-tokenizer.cmd");
+      try {
+        const batchContent = [
+          "@echo off",
+          `call "${vcvars}" >nul || exit /b %errorlevel%`,
+          `cl /nologo /O2 /W3 "${source}" /Fe:"${output}" /Fo:"${obj}" || exit /b %errorlevel%`,
+        ].join("\r\n");
+        fs.writeFileSync(batchPath, batchContent, "utf8");
+        execFileSync("cmd.exe", ["/d", "/c", batchPath], { stdio: "inherit" });
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+        fs.rmSync(obj, { force: true });
+      }
       console.log("Built bin/tokenizer-win32-x64.exe via MSVC");
       return;
     }
