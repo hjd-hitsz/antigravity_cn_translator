@@ -1,0 +1,3 @@
+[submodule "weights/edge-en-zh"]
+	path = weights/edge-en-zh
+	url = https://www.modelscope.cn/datasets/KokomiPai/Edge-Translator.git

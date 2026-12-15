@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "translator": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/dist/mcp-server.mjs"],
+      "env": {
+        "CN_TRANSLATOR_DATA_DIR": "${PLUGIN_DATA}"
+      },
+      "timeoutSeconds": -1,
+      "tools": {
+        "panel": { "eager": true, "background": "off" },
+        "titles": { "eager": true },
+        "thoughts": { "eager": true }
+      }
+    }
+  }
+}

@@ -1,0 +1,86 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  ONNXRUNTIME_NODE_INSTALL: skip
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x64
+          - os: windows-latest
+            target: win32-x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          lfs: true
+      - name: Pull ModelScope LFS weights
+        shell: bash
+        run: |
+          git -C weights/edge-en-zh lfs install --local
+          git -C weights/edge-en-zh lfs pull
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+      - run: npm test
+      - run: npm run validate:plugin
+      - run: npm prune --omit=dev
+      - name: Package self-contained release archive
+        shell: bash
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            node scripts/package-release.mjs --use-existing-node-modules --target "${{ matrix.target }}" --out-dir release-artifacts --expect-tag "${{ github.ref_name }}"
+          else
+            node scripts/package-release.mjs --use-existing-node-modules --target "${{ matrix.target }}" --out-dir release-artifacts
+          fi
+      - name: Upload workflow build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cn-translator-release-${{ matrix.target }}
+          path: |
+            release-artifacts/antigravity-cn-translator-v*-${{ matrix.target }}.tar.gz
+            release-artifacts/antigravity-cn-translator-v*-${{ matrix.target }}.tar.gz.sha256
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cn-translator-release-*
+          path: dist-artifacts
+          merge-multiple: true
+      - name: Combine SHA256SUMS.txt
+        run: |
+          cat dist-artifacts/*.sha256 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ github.ref_name }}"
+          ASSETS="dist-artifacts/antigravity-cn-translator-v*-*.tar.gz SHA256SUMS.txt"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" $ASSETS --clobber
+          else
+            gh release create "$TAG" $ASSETS --title "$TAG" --generate-notes
+          fi

@@ -1,0 +1,110 @@
+# CN Translator (`antigravity-cn-translator`)
+
+Antigravity 离线英译中插件：自动将英文**对话标题**翻译为中文，并在右侧边栏面板（`aux_pane`）或全页仪表盘中实时翻译**思维链摘要**（`PLANNER_RESPONSE.thinking`）。
+
+- **完全离线、零 API Key、零 Token 成本**：本地 CPU ONNX Marian-SSRU Edge 翻译模型。
+- **同时支持 Linux x64 与 Windows x64**：按平台提供原生分词器、ONNX 运行时库与独立发行包。
+- **标题自动翻译 + 批量翻译**：通过 `ConversationService.UpdateConversation` 写回中文标题，支持一键还原原始标题并锁定、单条重译与自定义标题。
+- **思维链摘要实时翻译**：读取 `transcript.jsonl`（截断字段自动回查 `transcript_full.jsonl`），保留 Markdown 代码块/行内代码/数学公式/HTML，磁盘 LRU 缓存增量翻译。
+- **可验证的页内自更新**：读取 GitHub Releases，按当前平台选择发行包，校验 `SHA256SUMS.txt`，优先通过 `agy plugin install`（失败回退原子目录替换）安装。
+
+## 功能特性
+
+### 1. 思维链翻译
+- 官方 MCP App 侧边栏面板（`aux_pane`）+ 全页面板（`global`）。
+- 三种显示模式：仅中文 / 中英对照 / 原文。
+- 按步骤展示：步骤编号、模型、时间、工具徽标、Markdown 渲染。
+- 标题优先队列（对话标题、思维链小标题 `high` 优先于正文 `normal`），持久化 LRU 缓存。
+
+### 2. 标题管理
+- 开关控制「新对话自动中文标题」：每轮对话结束后防抖 2 秒检查，英文标题自动翻译并写回。
+- 预览待翻译（dry-run）与「一键翻译全部英文标题」。
+- 单条操作：翻译 / 重译 / 还原并锁定 / 锁定 / 解锁 / 自定义改名并锁定。
+- 在 `$PLUGIN_DATA/title-translations.json` 持久化 `{ originalTitle, translatedTitle, locked, mode }`。
+
+### 3. 引擎与更新
+- 查看模型版本、分词器版本、权重路径、当前平台、缓存条数。
+- 预热模型 / 重启引擎 / 清空缓存 / 翻译测试框。
+- GitHub Releases 检测与一键升级（实时进度条、SHA-256 校验、tar 路径穿越与软链拦截）。
+
+## 安装
+
+### 使用 GitHub Release 发行包
+
+在 [Releases](https://github.com/hjd-hitsz/antigravity_cn_translator/releases) 页面下载对应平台压缩包：
+
+- `antigravity-cn-translator-v<version>-linux-x64.tar.gz`
+- `antigravity-cn-translator-v<version>-win32-x64.tar.gz`
+
+解压并安装：
+
+```bash
+tar -xzf antigravity-cn-translator-v0.1.0-linux-x64.tar.gz
+agy plugin install antigravity-cn-translator
+```
+
+Windows（PowerShell）：
+
+```powershell
+tar -xzf antigravity-cn-translator-v0.1.0-win32-x64.tar.gz
+agy plugin install antigravity-cn-translator
+```
+
+安装后重启 Antigravity 或重启插件的 MCP 服务。
+
+### 从源码构建
+
+权重存放于公开的 ModelScope Git LFS 子模块 `weights/edge-en-zh`（`KokomiPai/Edge-Translator`）：
+
+```bash
+git clone --recurse-submodules https://github.com/hjd-hitsz/antigravity_cn_translator.git
+cd antigravity_cn_translator
+git -C weights/edge-en-zh lfs install --local
+git -C weights/edge-en-zh lfs pull
+npm ci
+npm run build
+npm test
+node scripts/smoke-engine.mjs
+agy plugin install .
+```
+
+> 说明：Linux 下 `onnxruntime-node` 默认会尝试下载可选 CUDA Provider；本仓库在 CI/Release 脚本中设置了 `ONNXRUNTIME_NODE_INSTALL=skip`。本地执行 `npm ci` 时建议使用 `ONNXRUNTIME_NODE_INSTALL=skip npm ci`（仓库内 `.npmrc` 已默认跳过）。
+
+## 使用方式
+
+安装后，在 Antigravity 右侧 `+` 菜单选择「中文翻译」，或左侧栏打开「中文翻译」全页面板；也可以让 Agent 调用 `panel` 工具打开。
+
+插件注册的 MCP 工具：
+
+- `panel`：打开/刷新侧边栏或全页仪表盘。
+- `thoughts`：`get | retranslate | clear_cache` 获取/重译/清空思维链译文。
+- `titles`：`list | translate | batch_translate | restore | set_custom | toggle_lock | set_auto`。
+- `engine`：`status | prepare | restart | test_translate`（仅面板可见）。
+- `update`：`check | install`（仅面板可见）。
+
+Hook（`SessionStart`、`PreInvocation`、`PostInvocation`、`Stop`、`PreToolUse`）负责持久化会话上下文、ConversationService 凭据并写入标题检查队列，均非阻塞（`<20ms`）。
+
+## 架构说明
+
+- `src/engine/`：权重解析（插件 `weights/edge-en-zh` → 本地 `claudex-web` 回退）、分词器 IPC、ONNX Marian-SSRU 推理与分句、优先级 Worker、崩溃自动重启 Client。
+- `native/tokenizer.c`：跨平台 C 分词器桥接，Linux 加载 `libonnxruntime-genai.so`，Windows 加载 `onnxruntime-genai.dll`。
+- `src/markdown-translator.ts`：`needsTranslation`、Markdown AST 叶子翻译（保护代码/数学/HTML）、思维链分段、标题清理。
+- `src/title-translator.ts`：队列监听、自动/批量/手动翻译、锁定/还原/自定义标题持久化。
+- `src/thought-translator.ts`：`transcript.jsonl` / `transcript_full.jsonl` 解析、标题优先翻译、LRU 磁盘缓存。
+- `src/updater.ts` / `src/updater-http.ts`：兼容代理的 GitHub Releases 平台化自更新与严格安全校验。
+- `ui/`：`esbuild` 打包的单文件 MCP App 仪表盘，适配 Antigravity 浅/深色主题。
+
+## 开发与测试
+
+```bash
+npm ci
+npm run typecheck
+npm run build
+npm test
+npm run validate:plugin
+npm run package:release -- --target linux-x64 --out-dir release-artifacts
+```
+
+## 许可证
+
+[Apache-2.0](./LICENSE)。模型权重通过公开 ModelScope 子模块 `KokomiPai/Edge-Translator` 分发（Microsoft Edge 英→中翻译组件）。

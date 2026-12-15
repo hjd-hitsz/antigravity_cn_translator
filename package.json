@@ -1,0 +1,34 @@
+{
+  "name": "antigravity-cn-translator",
+  "version": "0.1.0",
+  "description": "Offline Chinese translator for Antigravity conversation titles and live chain-of-thought summaries",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "validate:plugin": "node scripts/validate-plugin.mjs",
+    "package:release": "node scripts/package-release.mjs",
+    "test:engine-smoke": "node scripts/smoke-engine.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.7.5",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "onnxruntime-node": "1.30.0",
+    "remark-gfm": "^4.0.1",
+    "remark-math": "^6.0.0",
+    "remark-parse": "^11.0.0",
+    "unified": "^11.0.5",
+    "zod": "^3.25.76"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "esbuild": "^0.25.4",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.4"
+  }
+}

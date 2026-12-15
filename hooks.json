@@ -1,0 +1,45 @@
+{
+  "antigravity-cn-translator-bridge": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ./scripts/hook-bridge.mjs",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./scripts/hook-bridge.mjs",
+        "timeout": 5
+      }
+    ],
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "node ./scripts/hook-bridge.mjs",
+        "timeout": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./scripts/hook-bridge.mjs",
+        "timeout": 5
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "call_mcp_tool|mcp_antigravity-cn-translator_.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./scripts/hook-bridge.mjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
