@@ -15,7 +15,7 @@ import {
   needsTranslation,
   translateMarkdown,
 } from "./markdown-translator.js";
-import type { ThoughtEntry, ThoughtSection, ThoughtSnapshot } from "./types.js";
+import type { ThoughtEntry, ThoughtSection, ThoughtSnapshot, ThoughtTurn } from "./types.js";
 
 interface CacheEntry {
   translated: string;
@@ -32,9 +32,18 @@ interface RawTranscriptRow {
   step_index?: number;
   created_at?: string;
   model?: string;
+  content?: string | null;
   thinking?: string | null;
   truncated_fields?: string[];
   tool_calls?: Array<{ name?: string }>;
+}
+
+interface TurnPromptContext {
+  turnId: string;
+  turnIndex: number;
+  userStepIndex?: number;
+  userPrompt: string;
+  userCreatedAt?: string;
 }
 
 interface ParsedPlannerRow {
@@ -43,6 +52,21 @@ interface ParsedPlannerRow {
   model?: string;
   thinking: string;
   toolNames: string[];
+  turn: TurnPromptContext;
+}
+
+export function extractUserPromptText(rawContent: string): string {
+  const source = String(rawContent ?? "").replace(/\r\n?/g, "\n").trim();
+  if (!source) return "";
+  const reqMatch = source.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i);
+  if (reqMatch) {
+    return reqMatch[1].trim();
+  }
+  return source
+    .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, "")
+    .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/gi, "")
+    .replace(/<\/?USER_REQUEST>/gi, "")
+    .trim();
 }
 
 export interface ThoughtTranslatorOptions {
@@ -257,24 +281,64 @@ export class ThoughtTranslator {
     const rows = this.readJsonLines(transcriptPath);
     let fullByStep: Map<number, RawTranscriptRow> | undefined;
     let fullPlannerRows: RawTranscriptRow[] | undefined;
+    let fullUserRows: RawTranscriptRow[] | undefined;
 
     const loadFull = () => {
       if (!fullTranscriptPath) return;
       if (fullByStep) return;
       fullByStep = new Map();
       fullPlannerRows = [];
+      fullUserRows = [];
       for (const row of this.readJsonLines(fullTranscriptPath)) {
-        if (row.type !== "PLANNER_RESPONSE") continue;
-        fullPlannerRows.push(row);
         if (typeof row.step_index === "number" && Number.isSafeInteger(row.step_index)) {
           fullByStep.set(row.step_index, row);
+        }
+        if (row.type === "PLANNER_RESPONSE") {
+          fullPlannerRows.push(row);
+        } else if (row.type === "USER_INPUT") {
+          fullUserRows.push(row);
         }
       }
     };
 
     const result: ParsedPlannerRow[] = [];
     let plannerIndex = 0;
+    let userIndex = 0;
+    let currentTurn: TurnPromptContext = {
+      turnId: "turn-pre",
+      turnIndex: 1,
+      userPrompt: "",
+    };
+
     for (const row of rows) {
+      if (row.type === "USER_INPUT") {
+        const fallbackUserIndex = userIndex;
+        userIndex += 1;
+        const userStepIndex =
+          typeof row.step_index === "number" && Number.isSafeInteger(row.step_index)
+            ? row.step_index
+            : undefined;
+        const truncatedFields = Array.isArray(row.truncated_fields) ? row.truncated_fields : [];
+        let rawContent = typeof row.content === "string" ? row.content : "";
+        if (truncatedFields.includes("content") || !rawContent.trim()) {
+          loadFull();
+          const fullRow =
+            (userStepIndex !== undefined ? fullByStep?.get(userStepIndex) : undefined) ??
+            fullUserRows?.[fallbackUserIndex];
+          if (fullRow && typeof fullRow.content === "string" && fullRow.content.trim()) {
+            rawContent = fullRow.content;
+          }
+        }
+        currentTurn = {
+          turnId: userStepIndex !== undefined ? `turn-${userStepIndex}` : `turn-user-${fallbackUserIndex}`,
+          turnIndex: userIndex,
+          userStepIndex,
+          userPrompt: extractUserPromptText(rawContent),
+          userCreatedAt: typeof row.created_at === "string" ? row.created_at : undefined,
+        };
+        continue;
+      }
+
       if (row.type !== "PLANNER_RESPONSE") continue;
       const fallbackStepIndex = plannerIndex;
       plannerIndex += 1;
@@ -306,6 +370,7 @@ export class ThoughtTranslator {
         model: typeof row.model === "string" ? row.model : undefined,
         thinking,
         toolNames,
+        turn: currentTurn,
       });
     }
     return result;
@@ -342,37 +407,43 @@ export class ThoughtTranslator {
         status: "empty",
         totalSteps: 0,
         entries: [],
+        turns: [],
         error: cid ? "未找到该对话的 transcript.jsonl" : "缺少 conversationId",
       };
     }
 
     const plannerRows = this.parsePlannerRows(transcriptPath, fullTranscriptPath);
-    const allEntries: ThoughtEntry[] = plannerRows.map((row) => ({
-      stepIndex: row.stepIndex,
-      createdAt: row.createdAt,
-      model: row.model,
-      toolNames: row.toolNames,
-      sections: extractThoughtSections(row.thinking).map((section) => ({
-        originalHeading: section.heading,
-        translatedHeading: section.heading && !needsTranslation(section.heading) ? section.heading : "",
-        originalBody: section.body,
-        translatedBody: section.body && !needsTranslation(section.body) ? section.body : "",
-        state: "original" as const,
-      })),
+    const allItems = plannerRows.map((row) => ({
+      turn: row.turn,
+      entry: {
+        stepIndex: row.stepIndex,
+        createdAt: row.createdAt,
+        model: row.model,
+        toolNames: row.toolNames,
+        sections: extractThoughtSections(row.thinking).map((section) => ({
+          originalHeading: section.heading,
+          translatedHeading: section.heading && !needsTranslation(section.heading) ? section.heading : "",
+          originalBody: section.body,
+          translatedBody: section.body && !needsTranslation(section.body) ? section.body : "",
+          state: "original" as ThoughtSection["state"],
+        })),
+      } satisfies ThoughtEntry,
     }));
 
-    const totalSteps = allEntries.length;
+    const totalSteps = allItems.length;
     if (totalSteps === 0) {
       return {
         conversationId: cid,
         status: "empty",
         totalSteps: 0,
         entries: [],
+        turns: [],
         transcriptPath,
       };
     }
     const maxSteps = options.maxSteps && options.maxSteps > 0 ? Math.trunc(options.maxSteps) : 100;
-    const entries = totalSteps > maxSteps ? allEntries.slice(-maxSteps) : allEntries;
+    const retainedItems = totalSteps > maxSteps ? allItems.slice(-maxSteps) : allItems;
+    const entries = retainedItems.map((item) => item.entry);
 
     let canTranslate = options.translate;
     let engineError: string | undefined;
@@ -548,11 +619,31 @@ export class ThoughtTranslator {
       }
     }
 
+    const turns: ThoughtTurn[] = [];
+    const turnMap = new Map<string, ThoughtTurn>();
+    for (const item of retainedItems) {
+      let group = turnMap.get(item.turn.turnId);
+      if (!group) {
+        group = {
+          turnId: item.turn.turnId,
+          turnIndex: item.turn.turnIndex,
+          userStepIndex: item.turn.userStepIndex,
+          userPrompt: item.turn.userPrompt,
+          userCreatedAt: item.turn.userCreatedAt,
+          entries: [],
+        };
+        turnMap.set(item.turn.turnId, group);
+        turns.push(group);
+      }
+      group.entries.push(item.entry);
+    }
+
     return {
       conversationId: cid,
       status,
       totalSteps,
       entries,
+      turns,
       transcriptPath,
       error: status === "error" ? engineError || "部分思维链翻译失败" : undefined,
     };

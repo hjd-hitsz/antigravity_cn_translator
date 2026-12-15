@@ -3,6 +3,7 @@ import type {
   ThoughtEntry,
   ThoughtSection,
   ThoughtSnapshot,
+  ThoughtTurn,
   UpdateCheckResult,
   UpdateInstallResult,
 } from "../src/types.js";
@@ -93,6 +94,8 @@ interface DashboardState {
   titleSettings: { autoTranslateTitles: boolean };
   thoughtSnapshot?: ThoughtSnapshot;
   thoughtMode: ThoughtMode;
+  expandedTurns: Record<string, boolean>;
+  lastKnownLatestTurnId?: string;
   thoughtsLoading: boolean;
   thoughtsRetranslating: boolean;
   thoughtsError?: string;
@@ -127,6 +130,7 @@ const state: DashboardState = {
   cacheEntries: 0,
   titleSettings: { autoTranslateTitles: true },
   thoughtMode: "zh",
+  expandedTurns: {},
   thoughtsLoading: false,
   thoughtsRetranslating: false,
   titles: [],
@@ -268,8 +272,9 @@ async function refreshThoughts(silent = false): Promise<void> {
     state.thoughtsError = snapshot.status === "error" ? snapshot.error : undefined;
     if (signature !== lastThoughtsSignature) {
       lastThoughtsSignature = signature;
+      syncLatestTurnExpansion(snapshot);
       state.thoughtSnapshot = snapshot;
-      if (!silent) render();
+      render();
     } else if (!silent) {
       render();
     }
@@ -296,6 +301,7 @@ async function retranslateThoughts(): Promise<void> {
       maxSteps: 60,
     });
     lastThoughtsSignature = JSON.stringify(snapshot);
+    syncLatestTurnExpansion(snapshot);
     state.thoughtSnapshot = snapshot;
     state.thoughtsError = snapshot.status === "error" ? snapshot.error : undefined;
     showToast("ok", "已重新翻译当前思维链");
@@ -761,8 +767,78 @@ function renderThoughtEntry(entry: ThoughtEntry, mode: ThoughtMode): string {
   `;
 }
 
+function resolveTurns(snapshot?: ThoughtSnapshot): ThoughtTurn[] {
+  if (!snapshot) return [];
+  if (Array.isArray(snapshot.turns) && snapshot.turns.length > 0) return snapshot.turns;
+  if (Array.isArray(snapshot.entries) && snapshot.entries.length > 0) {
+    return [
+      {
+        turnId: "turn-fallback",
+        turnIndex: 1,
+        userPrompt: "",
+        entries: snapshot.entries,
+      },
+    ];
+  }
+  return [];
+}
+
+function syncLatestTurnExpansion(snapshot: ThoughtSnapshot): void {
+  const turns = resolveTurns(snapshot);
+  const latestTurnId = turns.length > 0 ? turns[turns.length - 1].turnId : undefined;
+  if (latestTurnId && latestTurnId !== state.lastKnownLatestTurnId) {
+    state.expandedTurns = {};
+    state.lastKnownLatestTurnId = latestTurnId;
+  }
+}
+
+function isTurnExpanded(turnId: string, latestTurnId: string): boolean {
+  if (Object.prototype.hasOwnProperty.call(state.expandedTurns, turnId)) {
+    return state.expandedTurns[turnId];
+  }
+  return turnId === latestTurnId;
+}
+
+function renderThoughtTurn(
+  turn: ThoughtTurn,
+  mode: ThoughtMode,
+  isLatest: boolean,
+  expanded: boolean,
+): string {
+  const badgeText = isLatest ? `当前提问 #${turn.turnIndex}` : `提问 #${turn.turnIndex}`;
+  const promptText = turn.userPrompt?.trim() ? turn.userPrompt.trim() : "（未记录用户提问）";
+  const time = turn.userCreatedAt ? ` · ${formatTime(turn.userCreatedAt)}` : "";
+  const bodyHtml = expanded
+    ? `<div class="thought-turn-body">${turn.entries.map((entry) => renderThoughtEntry(entry, mode)).join("")}</div>`
+    : "";
+
+  return `
+    <section class="thought-turn ${expanded ? "expanded" : "collapsed"} ${isLatest ? "latest" : ""}">
+      <button type="button" class="thought-turn-toggle" data-turn-toggle="${esc(turn.turnId)}" aria-expanded="${expanded}">
+        <span class="turn-chevron" aria-hidden="true">${expanded ? "▾" : "▸"}</span>
+        <div class="turn-head-main">
+          <div class="turn-head-meta">
+            <span class="turn-badge ${isLatest ? "latest" : ""}">${esc(badgeText)}</span>
+            <span class="turn-meta">${turn.entries.length} 步思考${esc(time)}</span>
+          </div>
+          <div class="turn-prompt ${expanded ? "full" : "clamped"}">${esc(promptText)}</div>
+        </div>
+      </button>
+      ${bodyHtml}
+    </section>
+  `;
+}
+
 function renderThoughtsTab(): string {
   const snapshot = state.thoughtSnapshot;
+  const turns = resolveTurns(snapshot);
+  const latestTurnId = turns.length > 0 ? turns[turns.length - 1].turnId : "";
+  const anyCollapsed = turns.some((turn) => !isTurnExpanded(turn.turnId, latestTurnId));
+  const toggleAllBtn =
+    turns.length > 1
+      ? `<button type="button" class="btn btn-sm" id="toggle-all-turns-btn">${anyCollapsed ? "展开全部" : "仅看最新"}</button>`
+      : "";
+
   const toolbar = `
     <div class="card">
       <div class="toolbar toolbar-between">
@@ -775,6 +851,7 @@ function renderThoughtsTab(): string {
             .join("")}
         </div>
         <div class="toolbar">
+          ${toggleAllBtn}
           <button type="button" class="btn btn-sm" id="refresh-thoughts-btn" ${state.thoughtsLoading ? "disabled" : ""}>刷新</button>
           <button type="button" class="btn btn-sm btn-primary" id="retranslate-thoughts-btn" ${state.thoughtsRetranslating || !state.conversationId ? "disabled" : ""}>${state.thoughtsRetranslating ? "重译中…" : "重新翻译"}</button>
         </div>
@@ -792,7 +869,7 @@ function renderThoughtsTab(): string {
     `;
   } else if (state.thoughtsLoading && !snapshot) {
     bodyHtml = `<div class="empty-state"><div class="empty-title">正在读取并翻译思维链…</div><div>首次加载需要预热本地 ONNX 模型。</div></div>`;
-  } else if (!snapshot || snapshot.totalSteps === 0) {
+  } else if (!snapshot || turns.length === 0) {
     bodyHtml = `
       <div class="empty-state">
         <div class="empty-title">暂无思维链记录</div>
@@ -800,10 +877,16 @@ function renderThoughtsTab(): string {
       </div>
     `;
   } else {
-    const entriesHtml = snapshot.entries.map((entry) => renderThoughtEntry(entry, state.thoughtMode)).join("");
+    const turnsHtml = turns
+      .map((turn) => {
+        const isLatest = turn.turnId === latestTurnId;
+        const expanded = isTurnExpanded(turn.turnId, latestTurnId);
+        return renderThoughtTurn(turn, state.thoughtMode, isLatest, expanded);
+      })
+      .join("");
     bodyHtml = `
       ${state.thoughtsError ? `<div class="banner err">${esc(state.thoughtsError)}</div>` : ""}
-      <div class="thought-list">${entriesHtml}</div>
+      <div class="thought-turn-list">${turnsHtml}</div>
     `;
   }
 
@@ -1077,6 +1160,8 @@ function bindEvents(): void {
       state.conversationId = conversationSelect.value;
       state.thoughtSnapshot = undefined;
       state.thoughtsError = undefined;
+      state.expandedTurns = {};
+      state.lastKnownLatestTurnId = undefined;
       lastThoughtsSignature = "";
       render();
       void refreshThoughts();
@@ -1112,6 +1197,30 @@ function bindEvents(): void {
 
   $<HTMLButtonElement>("#refresh-thoughts-btn")?.addEventListener("click", () => void refreshThoughts());
   $<HTMLButtonElement>("#retranslate-thoughts-btn")?.addEventListener("click", () => void retranslateThoughts());
+  $<HTMLButtonElement>("#toggle-all-turns-btn")?.addEventListener("click", () => {
+    const turns = resolveTurns(state.thoughtSnapshot);
+    const latestTurnId = turns.length > 0 ? turns[turns.length - 1].turnId : "";
+    const anyCollapsed = turns.some((turn) => !isTurnExpanded(turn.turnId, latestTurnId));
+    if (anyCollapsed) {
+      const next: Record<string, boolean> = {};
+      for (const turn of turns) next[turn.turnId] = true;
+      state.expandedTurns = next;
+    } else {
+      state.expandedTurns = {};
+    }
+    render();
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-turn-toggle]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const turnId = btn.dataset.turnToggle;
+      if (!turnId) return;
+      const turns = resolveTurns(state.thoughtSnapshot);
+      const latestTurnId = turns.length > 0 ? turns[turns.length - 1].turnId : "";
+      const current = isTurnExpanded(turnId, latestTurnId);
+      state.expandedTurns = { ...state.expandedTurns, [turnId]: !current };
+      render();
+    });
+  });
 
   $<HTMLInputElement>("#auto-title-toggle")?.addEventListener("change", (event) => {
     const checked = (event.target as HTMLInputElement).checked;

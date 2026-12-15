@@ -91,11 +91,21 @@ export interface ThoughtEntry {
   sections: ThoughtSection[];
 }
 
+export interface ThoughtTurn {
+  turnId: string;
+  turnIndex: number;
+  userStepIndex?: number;
+  userPrompt: string;
+  userCreatedAt?: string;
+  entries: ThoughtEntry[];
+}
+
 export interface ThoughtSnapshot {
   conversationId: string;
   status: "ready" | "translating" | "empty" | "error";
   totalSteps: number;
   entries: ThoughtEntry[];
+  turns: ThoughtTurn[];
   transcriptPath?: string;
   error?: string;
 }

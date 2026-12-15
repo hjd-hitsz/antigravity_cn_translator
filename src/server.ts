@@ -146,6 +146,7 @@ server.registerTool(
         status: "empty",
         totalSteps: 0,
         entries: [],
+        turns: [],
         error: "缺少 conversationId：请打开一个对话或手动指定对话 ID。",
       };
       return {

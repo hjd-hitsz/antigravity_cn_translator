@@ -589,6 +589,120 @@ button {
 }
 
 /* Thought stream */
+.thought-turn-list {
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+}
+
+.thought-turn {
+	border: 1px solid var(--border);
+	border-radius: var(--radius-md);
+	background: var(--surface);
+	overflow: hidden;
+}
+
+.thought-turn.latest {
+	border-color: var(--accent-border);
+}
+
+.thought-turn-toggle {
+	width: 100%;
+	display: flex;
+	align-items: flex-start;
+	gap: 8px;
+	padding: 10px 12px;
+	border: 0;
+	background: var(--surface-subtle);
+	color: var(--fg);
+	text-align: left;
+	cursor: pointer;
+	transition: background-color 0.14s;
+}
+
+.thought-turn.latest > .thought-turn-toggle {
+	background: color-mix(in srgb, var(--accent-soft) 72%, var(--surface-subtle));
+}
+
+.thought-turn-toggle:hover {
+	background: var(--surface-elevated);
+}
+
+.turn-chevron {
+	width: 14px;
+	margin-top: 2px;
+	color: var(--fg-muted);
+	font-size: 12px;
+	line-height: 1;
+	flex-shrink: 0;
+}
+
+.turn-head-main {
+	flex: 1 1 auto;
+	min-width: 0;
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+}
+
+.turn-head-meta {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 6px;
+}
+
+.turn-badge {
+	display: inline-flex;
+	align-items: center;
+	padding: 1px 7px;
+	border-radius: var(--radius-pill);
+	border: 1px solid var(--border);
+	background: var(--surface);
+	color: var(--fg-secondary);
+	font-size: 11px;
+	font-weight: 700;
+}
+
+.turn-badge.latest {
+	color: var(--accent);
+	border-color: var(--accent-border);
+	background: var(--surface);
+}
+
+.turn-meta {
+	font-size: 11px;
+	color: var(--fg-muted);
+}
+
+.turn-prompt {
+	font-size: 12.5px;
+	font-weight: 600;
+	line-height: 1.45;
+	color: var(--fg);
+	word-break: break-word;
+}
+
+.turn-prompt.clamped {
+	display: -webkit-box;
+	-webkit-line-clamp: 2;
+	-webkit-box-orient: vertical;
+	overflow: hidden;
+}
+
+.turn-prompt.full {
+	white-space: pre-wrap;
+}
+
+.thought-turn-body {
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+	padding: 10px;
+	border-top: 1px solid var(--border);
+	background: var(--bg);
+}
+
 .thought-list {
 	display: flex;
 	flex-direction: column;

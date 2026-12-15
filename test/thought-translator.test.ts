@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { TranslationEngine } from "../src/engine/client.js";
-import { ThoughtTranslator } from "../src/thought-translator.js";
+import { ThoughtTranslator, extractUserPromptText } from "../src/thought-translator.js";
 
 interface MockEngineController {
   engine: TranslationEngine;
@@ -267,5 +267,75 @@ describe("ThoughtTranslator", () => {
     const snapshot = await translator.getSnapshot("conv-fallback");
     expect(snapshot.status).toBe("ready");
     expect(snapshot.entries[0].sections[0].translatedBody).toBe("回退(Fallback transcript thinking.)");
+  });
+
+  it("extracts clean user prompts and groups thoughts by user turn including truncated USER_INPUT", async () => {
+    expect(
+      extractUserPromptText(
+        "<USER_REQUEST>\nWhy is the title English?\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\ntime: 123\n</ADDITIONAL_METADATA>",
+      ),
+    ).toBe("Why is the title English?");
+
+    const logsDir = path.join(tempDir, "brain", "conv-turns", ".system_generated", "logs");
+    const convTranscript = path.join(logsDir, "transcript.jsonl");
+    const convFullTranscript = path.join(logsDir, "transcript_full.jsonl");
+
+    writeJsonLines(convTranscript, [
+      {
+        type: "USER_INPUT",
+        step_index: 0,
+        created_at: "2026-12-15T10:00:00Z",
+        content: "<USER_REQUEST>\nFirst question about title\n</USER_REQUEST>\n<ADDITIONAL_METADATA>x</ADDITIONAL_METADATA>",
+      },
+      {
+        type: "PLANNER_RESPONSE",
+        step_index: 1,
+        thinking: "Thinking for first question.",
+      },
+      {
+        type: "USER_INPUT",
+        step_index: 10,
+        created_at: "2026-12-15T10:05:00Z",
+        truncated_fields: ["content"],
+        content: "TRUNCATED USER INPUT",
+      },
+      {
+        type: "PLANNER_RESPONSE",
+        step_index: 11,
+        thinking: "Thinking step A for second question.",
+      },
+      {
+        type: "PLANNER_RESPONSE",
+        step_index: 12,
+        thinking: "Thinking step B for second question.",
+      },
+    ]);
+
+    writeJsonLines(convFullTranscript, [
+      {
+        type: "USER_INPUT",
+        step_index: 10,
+        created_at: "2026-12-15T10:05:00Z",
+        content: "<USER_REQUEST>\nSecond question from full transcript\n</USER_REQUEST>\n<ADDITIONAL_METADATA>y</ADDITIONAL_METADATA>",
+      },
+    ]);
+
+    const mock = createMockEngine("译");
+    const translator = new ThoughtTranslator({
+      dataDir: process.env.CN_TRANSLATOR_DATA_DIR,
+      engine: mock.engine,
+      transcriptPathOverride: convTranscript,
+    });
+
+    const snapshot = await translator.getSnapshot("conv-turns");
+    expect(snapshot.turns).toHaveLength(2);
+    expect(snapshot.turns[0].turnIndex).toBe(1);
+    expect(snapshot.turns[0].userPrompt).toBe("First question about title");
+    expect(snapshot.turns[0].entries).toHaveLength(1);
+    expect(snapshot.turns[0].entries[0].stepIndex).toBe(1);
+
+    expect(snapshot.turns[1].turnIndex).toBe(2);
+    expect(snapshot.turns[1].userPrompt).toBe("Second question from full transcript");
+    expect(snapshot.turns[1].entries.map((e) => e.stepIndex)).toEqual([11, 12]);
   });
 });
