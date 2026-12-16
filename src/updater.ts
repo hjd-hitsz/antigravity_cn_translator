@@ -387,27 +387,34 @@ export function parseSha256Sums(content: string, assetName: string): string | un
   return listSha256SumEntries(content).find((entry) => entry.name === assetName)?.digest;
 }
 
+export function isLiteArchiveName(assetName: string | undefined): boolean {
+  return Boolean(assetName && /-lite\.tar\.gz$/i.test(assetName.trim()));
+}
+
 export function selectReleaseAssets(
   assets: GitHubReleaseAsset[] = [],
   target: string = getTargetPlatform(),
+  opts?: { preferLite?: boolean },
 ): {
   archive?: GitHubReleaseAsset;
   sha256?: GitHubReleaseAsset;
 } {
   const targetLower = target.toLowerCase();
-  const exact = assets.find((asset) => {
+  const fullExact = assets.find((asset) => {
     const name = asset.name.toLowerCase();
-    return (
-      name.startsWith("antigravity-cn-translator-") &&
-      name.endsWith(`-${targetLower}.tar.gz`)
-    );
+    return name.startsWith("antigravity-cn-translator-") && name.endsWith(`-${targetLower}.tar.gz`);
+  });
+  const liteExact = assets.find((asset) => {
+    const name = asset.name.toLowerCase();
+    return name.startsWith("antigravity-cn-translator-") && name.endsWith(`-${targetLower}-lite.tar.gz`);
   });
   const loose = assets.find((asset) => {
     const name = asset.name.toLowerCase();
     return name.includes("antigravity-cn-translator") && name.endsWith(`-${targetLower}.tar.gz`);
   });
   const sha256 = assets.find((asset) => asset.name.toLowerCase() === "sha256sums.txt");
-  return { archive: exact ?? loose, sha256 };
+  const archive = opts?.preferLite && liteExact ? liteExact : (fullExact ?? loose);
+  return { archive, sha256 };
 }
 
 function getApiBase(): string {
@@ -780,6 +787,7 @@ async function fetchReleaseViaWeb(
   targetPlatform: string,
   userAgent: string,
   signal?: AbortSignal,
+  preferLite = false,
 ): Promise<WebReleaseLookupResult> {
   const customWebBase = process.env.CN_TRANSLATOR_UPDATE_WEB_BASE?.trim();
   const webBase = getWebBase();
@@ -847,7 +855,7 @@ async function fetchReleaseViaWeb(
       browser_download_url: `${webBase}/${repo}/releases/download/${encodedTag}/${encodeURIComponent(entry.name)}`,
     }));
     assets.push({ name: "SHA256SUMS.txt", browser_download_url: sha256CandidateUrl });
-    const selected = selectReleaseAssets(assets, targetPlatform);
+    const selected = selectReleaseAssets(assets, targetPlatform, { preferLite });
     archive = selected.archive;
     sha256 = selected.sha256;
   } catch (err) {
@@ -916,7 +924,8 @@ export async function checkForUpdate(opts?: {
   const webBase = getWebBase();
   const eligibility = detectInstallEligibility(pluginRoot);
   const targetPlatform = getTargetPlatform();
-  const cacheKey = `${pluginRoot}|${repo}|${apiBase}|${webBase}|${targetPlatform}`;
+  const preferLite = hasLocalWeights(pluginRoot, targetPlatform);
+  const cacheKey = `${pluginRoot}|${repo}|${apiBase}|${webBase}|${targetPlatform}|${preferLite ? "lite" : "full"}`;
 
   if (!opts?.force && cachedEntry && cachedEntry.key === cacheKey && cachedEntry.expiresAt > Date.now()) {
     const d = cachedEntry.data;
@@ -983,7 +992,7 @@ export async function checkForUpdate(opts?: {
       const payload = JSON.parse(res.body.toString("utf8")) as GitHubReleasePayload;
       const releaseTag = typeof payload.tag_name === "string" ? payload.tag_name.trim() : undefined;
       const latestVersion = releaseTag ? releaseTag.replace(/^v/i, "") : undefined;
-      const { archive, sha256 } = selectReleaseAssets(payload.assets, targetPlatform);
+      const { archive, sha256 } = selectReleaseAssets(payload.assets, targetPlatform, { preferLite });
       const hasUpdate = Boolean(latestVersion && compareSemver(latestVersion, effectiveCurrent) > 0);
       const releaseNotes = typeof payload.body === "string" && payload.body.trim() ? payload.body.trim() : undefined;
 
@@ -1047,7 +1056,7 @@ export async function checkForUpdate(opts?: {
 
   if (shouldFallbackToWeb && canUseWebFallback) {
     try {
-      const webRes = await fetchReleaseViaWeb(repo, targetPlatform, userAgent, opts?.signal);
+      const webRes = await fetchReleaseViaWeb(repo, targetPlatform, userAgent, opts?.signal, preferLite);
       if (webRes.noRelease) {
         cachedEntry = {
           key: cacheKey,
@@ -1152,12 +1161,9 @@ function assertNoUnsafeFiles(dir: string): void {
   }
 }
 
-export function requiredPluginFiles(platform: string = getTargetPlatform()): string[] {
+export function requiredPluginBaseFiles(platform: string = getTargetPlatform()): string[] {
   const isWindows = platform.startsWith("win32");
   const tokenizer = isWindows ? "bin/tokenizer-win32-x64.exe" : "bin/tokenizer-linux-x64";
-  const runtime = isWindows
-    ? "weights/edge-en-zh/runtime/win32-x64/onnxruntime-genai.dll"
-    : "weights/edge-en-zh/runtime/linux-x64/libonnxruntime-genai.so";
   return [
     "plugin.json",
     "mcp_config.json",
@@ -1167,6 +1173,15 @@ export function requiredPluginFiles(platform: string = getTargetPlatform()): str
     "dist/ui/dashboard.html",
     "scripts/hook-bridge.mjs",
     tokenizer,
+  ];
+}
+
+export function requiredWeightsFiles(platform: string = getTargetPlatform()): string[] {
+  const isWindows = platform.startsWith("win32");
+  const runtime = isWindows
+    ? "weights/edge-en-zh/runtime/win32-x64/onnxruntime-genai.dll"
+    : "weights/edge-en-zh/runtime/linux-x64/libonnxruntime-genai.so";
+  return [
     "weights/edge-en-zh/manifest.json",
     "weights/edge-en-zh/model/config.json",
     "weights/edge-en-zh/model/genai_config.json",
@@ -1175,6 +1190,22 @@ export function requiredPluginFiles(platform: string = getTargetPlatform()): str
     "weights/edge-en-zh/model/decoder.onnx",
     runtime,
   ];
+}
+
+export function requiredPluginFiles(platform: string = getTargetPlatform()): string[] {
+  return [...requiredPluginBaseFiles(platform), ...requiredWeightsFiles(platform)];
+}
+
+export function hasLocalWeights(pluginDir: string, platform: string = getTargetPlatform()): boolean {
+  for (const rel of requiredWeightsFiles(platform)) {
+    const full = path.join(pluginDir, rel);
+    try {
+      if (!fs.lstatSync(full).isFile()) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
 }
 
 function resolveExtractedPluginDir(extractDir: string): string {
@@ -1189,13 +1220,17 @@ function resolveExtractedPluginDir(extractDir: string): string {
   throw new Error("Invalid release archive: missing top-level plugin directory with plugin.json.");
 }
 
-function validateExtractedBundle(pluginDir: string): PluginManifest {
+function validateExtractedBundle(
+  pluginDir: string,
+  opts?: { allowWithoutWeights?: boolean },
+): PluginManifest {
   assertNoUnsafeFiles(pluginDir);
   const manifest = readPluginManifest(pluginDir);
   if (manifest.name !== PLUGIN_NAME || !manifest.version || manifest.version === "0.0.0") {
     throw new Error(`Invalid extracted plugin.json manifest (name=${manifest.name}, version=${manifest.version}).`);
   }
-  for (const rel of requiredPluginFiles()) {
+  const required = opts?.allowWithoutWeights ? requiredPluginBaseFiles() : requiredPluginFiles();
+  for (const rel of required) {
     const full = path.join(pluginDir, rel);
     if (!fs.existsSync(full) || !fs.lstatSync(full).isFile()) {
       throw new Error(`Invalid release archive: missing required file ${rel}`);
@@ -1574,7 +1609,23 @@ export async function installUpdate(opts?: {
 
       const extractDir = path.join(stagingDir, "extracted");
       const extractedPluginDir = resolveExtractedPluginDir(extractDir);
-      const installedManifest = validateExtractedBundle(extractedPluginDir);
+      const isLiteAsset = isLiteArchiveName(check.assetName);
+      const installedManifest = validateExtractedBundle(extractedPluginDir, {
+        allowWithoutWeights: isLiteAsset,
+      });
+
+      const targetPlatform = getTargetPlatform();
+      if (isLiteAsset && !hasLocalWeights(extractedPluginDir, targetPlatform)) {
+        if (!hasLocalWeights(check.pluginRoot, targetPlatform)) {
+          throw new Error(
+            "Downloaded lite release archive without translation weights, and local weights/edge-en-zh are missing or incomplete. Please install using the full release archive.",
+          );
+        }
+        const srcWeights = path.join(check.pluginRoot, "weights", "edge-en-zh");
+        const destWeights = path.join(extractedPluginDir, "weights", "edge-en-zh");
+        fs.mkdirSync(path.dirname(destWeights), { recursive: true });
+        fs.cpSync(srcWeights, destWeights, { recursive: true, dereference: true, preserveTimestamps: true });
+      }
 
       opts?.signal?.throwIfAborted();
       if (opts?.beforeInstall) {

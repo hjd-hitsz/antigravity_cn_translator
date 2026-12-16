@@ -33,10 +33,16 @@ Offline English → Chinese translator plugin for Antigravity. It translates **c
 
 Download the archive for your platform from the [Releases](https://github.com/hjd-hitsz/antigravity_cn_translator/releases) page:
 
-- `antigravity-cn-translator-v<version>-linux-x64.tar.gz`
-- `antigravity-cn-translator-v<version>-win32-x64.tar.gz`
+- **Full package (for new installations, includes offline translation model `weights/edge-en-zh`)**:
+  - `antigravity-cn-translator-v<version>-linux-x64.tar.gz`
+  - `antigravity-cn-translator-v<version>-win32-x64.tar.gz`
+- **Lite update package (for existing users updating, excludes `weights/edge-en-zh`)**:
+  - `antigravity-cn-translator-v<version>-linux-x64-lite.tar.gz`
+  - `antigravity-cn-translator-v<version>-win32-x64-lite.tar.gz`
 
-Extract and install with Antigravity CLI:
+> The built-in self-updater automatically downloads the `-lite` package when valid local weights are already present, and falls back to the full package otherwise.
+
+Fresh install (full package):
 
 ```bash
 tar -xzf antigravity-cn-translator-v0.1.0-linux-x64.tar.gz
@@ -48,6 +54,12 @@ On Windows (PowerShell):
 ```powershell
 tar -xzf antigravity-cn-translator-v0.1.0-win32-x64.tar.gz
 agy plugin install antigravity-cn-translator
+```
+
+Manual update (lite package, extract over your existing plugin directory so `weights/edge-en-zh` is preserved):
+
+```bash
+tar -xzf antigravity-cn-translator-v<version>-linux-x64-lite.tar.gz -C ~/.gemini/config/plugins
 ```
 
 Restart Antigravity / the plugin MCP server after installation.

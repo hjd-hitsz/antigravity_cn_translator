@@ -71,13 +71,22 @@ function createValidPluginFiles(dir: string, version: string, marker = "original
   fs.writeFileSync(path.join(dir, runtimeRel), "runtime-library");
 }
 
-function buildArchiveTarGz(version: string, marker = "upgraded"): { buf: Buffer; sha256: string; name: string } {
+function buildArchiveTarGz(
+  version: string,
+  marker = "upgraded",
+  opts?: { includeWeights?: boolean },
+): { buf: Buffer; sha256: string; name: string } {
+  const includeWeights = opts?.includeWeights ?? true;
   const stage = fs.mkdtempSync(path.join(os.tmpdir(), "cn-translator-tar-src-"));
   try {
     const pluginDir = path.join(stage, "antigravity-cn-translator");
     createValidPluginFiles(pluginDir, version, marker);
+    if (!includeWeights) {
+      fs.rmSync(path.join(pluginDir, "weights"), { recursive: true, force: true });
+    }
     const target = getTargetPlatform();
-    const name = `antigravity-cn-translator-v${version}-${target}.tar.gz`;
+    const suffix = includeWeights ? "" : "-lite";
+    const name = `antigravity-cn-translator-v${version}-${target}${suffix}.tar.gz`;
     execFileSync("tar", ["-czf", name, "antigravity-cn-translator"], { cwd: stage });
     const buf = fs.readFileSync(path.join(stage, name));
     const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
@@ -138,16 +147,20 @@ describe("updater helpers", () => {
     expect(parseSha256Sums(content, "missing.tar.gz")).toBeUndefined();
   });
 
-  it("selects platform-specific release archives and SHA256SUMS.txt", () => {
+  it("selects platform-specific release archives (full and lite) and SHA256SUMS.txt", () => {
     const assets = [
       { name: "antigravity-cn-translator-v0.2.0-linux-x64.tar.gz", browser_download_url: "https://example.com/linux" },
+      { name: "antigravity-cn-translator-v0.2.0-linux-x64-lite.tar.gz", browser_download_url: "https://example.com/linux-lite" },
       { name: "antigravity-cn-translator-v0.2.0-win32-x64.tar.gz", browser_download_url: "https://example.com/win" },
       { name: "SHA256SUMS.txt", browser_download_url: "https://example.com/sums" },
     ];
     expect(selectReleaseAssets(assets, "linux-x64").archive?.name).toBe(
       "antigravity-cn-translator-v0.2.0-linux-x64.tar.gz",
     );
-    expect(selectReleaseAssets(assets, "win32-x64").archive?.name).toBe(
+    expect(selectReleaseAssets(assets, "linux-x64", { preferLite: true }).archive?.name).toBe(
+      "antigravity-cn-translator-v0.2.0-linux-x64-lite.tar.gz",
+    );
+    expect(selectReleaseAssets(assets, "win32-x64", { preferLite: true }).archive?.name).toBe(
       "antigravity-cn-translator-v0.2.0-win32-x64.tar.gz",
     );
     expect(selectReleaseAssets(assets, "darwin-arm64").archive).toBeUndefined();
@@ -673,5 +686,77 @@ describe("update check and install flow", () => {
 
     fs.mkdirSync(path.join(destDir, ".git"), { recursive: true });
     expect(() => inPlaceSyncPluginDir(srcDir, destDir)).toThrow(/Git repository/i);
+  });
+
+  it("prefers lite archive when local weights exist, preserves weights on upgrade, and falls back to full when weights are missing", async () => {
+    const pluginRoot = setupPluginRoot("0.1.0", "original");
+    const encoderPath = path.join(pluginRoot, "weights", "edge-en-zh", "model", "encoder.onnx");
+    fs.writeFileSync(encoderPath, "existing-local-weights-payload");
+
+    const fullArchive = buildArchiveTarGz("0.2.0", "full-upgraded", { includeWeights: true });
+    const liteArchive = buildArchiveTarGz("0.2.0", "lite-upgraded", { includeWeights: false });
+
+    const server = await startMockReleaseServer((req, res) => {
+      const url = req.url || "/";
+      if (url === "/repos/hjd-hitsz/antigravity_cn_translator/releases/latest") {
+        res.setHeader("Content-Type", "application/json");
+        res.end(
+          JSON.stringify({
+            tag_name: "v0.2.0",
+            assets: [
+              {
+                name: fullArchive.name,
+                browser_download_url: `${server.baseUrl}/download/${fullArchive.name}`,
+                size: fullArchive.buf.length,
+              },
+              {
+                name: liteArchive.name,
+                browser_download_url: `${server.baseUrl}/download/${liteArchive.name}`,
+                size: liteArchive.buf.length,
+              },
+              { name: "SHA256SUMS.txt", browser_download_url: `${server.baseUrl}/download/SHA256SUMS.txt` },
+            ],
+          }),
+        );
+        return;
+      }
+      if (url === "/download/SHA256SUMS.txt") {
+        res.setHeader("Content-Type", "text/plain");
+        res.end(`${fullArchive.sha256}  ${fullArchive.name}\n${liteArchive.sha256}  ${liteArchive.name}\n`);
+        return;
+      }
+      if (url === `/download/${liteArchive.name}`) {
+        res.setHeader("Content-Length", String(liteArchive.buf.length));
+        res.end(liteArchive.buf);
+        return;
+      }
+      if (url === `/download/${fullArchive.name}`) {
+        res.setHeader("Content-Length", String(fullArchive.buf.length));
+        res.end(fullArchive.buf);
+        return;
+      }
+      res.statusCode = 404;
+      res.end("not found");
+    });
+
+    try {
+      process.env.CN_TRANSLATOR_UPDATE_API_BASE = server.baseUrl;
+
+      const checkWithWeights = await checkForUpdate({ force: true, runningVersion: "0.1.0" });
+      expect(checkWithWeights.assetName).toBe(liteArchive.name);
+
+      const res = await installUpdate({ runningVersion: "0.1.0" });
+      expect(res.upgraded).toBe(true);
+      expect(res.installedVersion).toBe("0.2.0");
+      expect(fs.readFileSync(path.join(pluginRoot, "dist", "mcp-server.mjs"), "utf8")).toContain("lite-upgraded");
+      expect(fs.readFileSync(encoderPath, "utf8")).toBe("existing-local-weights-payload");
+
+      // When local weights are missing, checkForUpdate should select the full archive.
+      fs.rmSync(path.join(pluginRoot, "weights"), { recursive: true, force: true });
+      const checkWithoutWeights = await checkForUpdate({ force: true, runningVersion: "0.2.0" });
+      expect(checkWithoutWeights.assetName).toBe(fullArchive.name);
+    } finally {
+      await server.close();
+    }
   });
 });

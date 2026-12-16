@@ -43,13 +43,13 @@ jobs:
       - run: npm test
       - run: npm run validate:plugin
       - run: npm prune --omit=dev
-      - name: Package self-contained release archive
+      - name: Package self-contained release archives (full + lite)
         shell: bash
         run: |
           if [ "${{ github.ref_type }}" = "tag" ]; then
-            node scripts/package-release.mjs --use-existing-node-modules --target "${{ matrix.target }}" --out-dir release-artifacts --expect-tag "${{ github.ref_name }}"
+            node scripts/package-release.mjs --use-existing-node-modules --target "${{ matrix.target }}" --variant all --out-dir release-artifacts --expect-tag "${{ github.ref_name }}"
           else
-            node scripts/package-release.mjs --use-existing-node-modules --target "${{ matrix.target }}" --out-dir release-artifacts
+            node scripts/package-release.mjs --use-existing-node-modules --target "${{ matrix.target }}" --variant all --out-dir release-artifacts
           fi
       - name: Upload workflow build artifacts
         uses: actions/upload-artifact@v4
@@ -58,6 +58,8 @@ jobs:
           path: |
             release-artifacts/antigravity-cn-translator-v*-${{ matrix.target }}.tar.gz
             release-artifacts/antigravity-cn-translator-v*-${{ matrix.target }}.tar.gz.sha256
+            release-artifacts/antigravity-cn-translator-v*-${{ matrix.target }}-lite.tar.gz
+            release-artifacts/antigravity-cn-translator-v*-${{ matrix.target }}-lite.tar.gz.sha256
 
   publish:
     if: github.ref_type == 'tag'

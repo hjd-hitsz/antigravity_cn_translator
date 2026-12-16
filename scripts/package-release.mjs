@@ -159,9 +159,34 @@ function pruneOnnxRuntimeBin(nodeModulesDir, target) {
   }
 }
 
+function normalizeVariant(variant = "full") {
+  if (variant === "full" || variant === "lite") return variant;
+  throw new Error(`Unsupported --variant: ${variant} (supported: full, lite, all)`);
+}
+
+function updateSha256SumsFile(sumsPath, archiveName, shaLine) {
+  let existingLines = [];
+  if (fs.existsSync(sumsPath)) {
+    existingLines = fs
+      .readFileSync(sumsPath, "utf8")
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => {
+        if (!line) return false;
+        const match = line.match(/^[0-9a-fA-F]{64}\s+[* ]?(.+)$/);
+        if (!match) return true;
+        return path.posix.basename(match[1].trim().replace(/\\/g, "/")) !== archiveName;
+      });
+  }
+  existingLines.push(shaLine.trimEnd());
+  fs.writeFileSync(sumsPath, `${existingLines.join("\n")}\n`, "utf8");
+}
+
 export async function packageRelease(options = {}) {
   const root = path.resolve(options.root ?? path.resolve(import.meta.dirname, ".."));
   const target = options.target ?? `${process.platform}-${process.arch}`;
+  const variant = normalizeVariant(options.variant ?? "full");
+  const includeWeights = variant === "full";
   const info = targetInfo(target);
   const outDir = path.resolve(options.outDir ?? path.join(root, ".tmp", "release"));
   const useExistingNodeModules = Boolean(options.useExistingNodeModules);
@@ -194,17 +219,19 @@ export async function packageRelease(options = {}) {
   }
 
   const weightsSrc = path.join(root, "weights", "edge-en-zh");
-  if (!fs.existsSync(path.join(weightsSrc, "manifest.json"))) {
-    throw new Error("Missing weights/edge-en-zh/manifest.json. Run git submodule update --init --recursive and git lfs pull.");
-  }
-  for (const rel of ["model/config.json", "model/genai_config.json", "model/tokenizer.json", "model/encoder.onnx", "model/decoder.onnx"]) {
-    if (!fs.existsSync(path.join(weightsSrc, rel))) {
-      throw new Error(`Missing weights file: weights/edge-en-zh/${rel}`);
-    }
-  }
   const runtimeSrc = path.join(weightsSrc, "runtime", target);
-  if (!fs.existsSync(path.join(runtimeSrc, info.runtimeLib))) {
-    throw new Error(`Missing weights runtime library for ${target}: runtime/${target}/${info.runtimeLib}`);
+  if (includeWeights) {
+    if (!fs.existsSync(path.join(weightsSrc, "manifest.json"))) {
+      throw new Error("Missing weights/edge-en-zh/manifest.json. Run git submodule update --init --recursive and git lfs pull.");
+    }
+    for (const rel of ["model/config.json", "model/genai_config.json", "model/tokenizer.json", "model/encoder.onnx", "model/decoder.onnx"]) {
+      if (!fs.existsSync(path.join(weightsSrc, rel))) {
+        throw new Error(`Missing weights file: weights/edge-en-zh/${rel}`);
+      }
+    }
+    if (!fs.existsSync(path.join(runtimeSrc, info.runtimeLib))) {
+      throw new Error(`Missing weights runtime library for ${target}: runtime/${target}/${info.runtimeLib}`);
+    }
   }
 
   fs.mkdirSync(outDir, { recursive: true });
@@ -239,15 +266,17 @@ export async function packageRelease(options = {}) {
     fs.mkdirSync(path.join(stageDir, "bin"), { recursive: true });
     fs.copyFileSync(path.join(root, tokenizerRel), path.join(stageDir, tokenizerRel));
 
-    const stageWeights = path.join(stageDir, "weights", "edge-en-zh");
-    fs.mkdirSync(path.join(stageWeights, "runtime", target), { recursive: true });
-    fs.copyFileSync(path.join(weightsSrc, "manifest.json"), path.join(stageWeights, "manifest.json"));
-    const weightsReadme = path.join(weightsSrc, "README.md");
-    if (fs.existsSync(weightsReadme)) {
-      fs.copyFileSync(weightsReadme, path.join(stageWeights, "README.md"));
+    if (includeWeights) {
+      const stageWeights = path.join(stageDir, "weights", "edge-en-zh");
+      fs.mkdirSync(path.join(stageWeights, "runtime", target), { recursive: true });
+      fs.copyFileSync(path.join(weightsSrc, "manifest.json"), path.join(stageWeights, "manifest.json"));
+      const weightsReadme = path.join(weightsSrc, "README.md");
+      if (fs.existsSync(weightsReadme)) {
+        fs.copyFileSync(weightsReadme, path.join(stageWeights, "README.md"));
+      }
+      fs.cpSync(path.join(weightsSrc, "model"), path.join(stageWeights, "model"), { recursive: true });
+      fs.cpSync(runtimeSrc, path.join(stageWeights, "runtime", target), { recursive: true });
     }
-    fs.cpSync(path.join(weightsSrc, "model"), path.join(stageWeights, "model"), { recursive: true });
-    fs.cpSync(runtimeSrc, path.join(stageWeights, "runtime", target), { recursive: true });
 
     if (useExistingNodeModules) {
       const nmSrc = path.join(root, "node_modules");
@@ -296,13 +325,17 @@ export async function packageRelease(options = {}) {
       "dist/ui/dashboard.html",
       "scripts/hook-bridge.mjs",
       tokenizerRel,
-      "weights/edge-en-zh/manifest.json",
-      "weights/edge-en-zh/model/config.json",
-      "weights/edge-en-zh/model/genai_config.json",
-      "weights/edge-en-zh/model/tokenizer.json",
-      "weights/edge-en-zh/model/encoder.onnx",
-      "weights/edge-en-zh/model/decoder.onnx",
-      `weights/edge-en-zh/runtime/${target}/${info.runtimeLib}`,
+      ...(includeWeights
+        ? [
+            "weights/edge-en-zh/manifest.json",
+            "weights/edge-en-zh/model/config.json",
+            "weights/edge-en-zh/model/genai_config.json",
+            "weights/edge-en-zh/model/tokenizer.json",
+            "weights/edge-en-zh/model/encoder.onnx",
+            "weights/edge-en-zh/model/decoder.onnx",
+            `weights/edge-en-zh/runtime/${target}/${info.runtimeLib}`,
+          ]
+        : []),
     ];
     for (const rel of requiredInStage) {
       if (!fs.existsSync(path.join(stageDir, rel))) {
@@ -310,7 +343,8 @@ export async function packageRelease(options = {}) {
       }
     }
 
-    const archiveName = `antigravity-cn-translator-v${manifest.version}-${target}.tar.gz`;
+    const archiveSuffix = includeWeights ? "" : "-lite";
+    const archiveName = `antigravity-cn-translator-v${manifest.version}-${target}${archiveSuffix}.tar.gz`;
     const archivePath = path.join(outDir, archiveName);
     const stageRootName = path.basename(stageRoot);
     execFileSync("tar", ["-czf", archiveName, "-C", stageRootName, "antigravity-cn-translator"], {
@@ -323,9 +357,9 @@ export async function packageRelease(options = {}) {
     const sha256Path = path.join(outDir, `${archiveName}.sha256`);
     const sumsPath = path.join(outDir, "SHA256SUMS.txt");
     fs.writeFileSync(sha256Path, shaLine, "utf8");
-    fs.writeFileSync(sumsPath, shaLine, "utf8");
+    updateSha256SumsFile(sumsPath, archiveName, shaLine);
 
-    return { version: manifest.version, target, archiveName, archivePath, sha256, sha256Path, sumsPath };
+    return { version: manifest.version, target, variant, archiveName, archivePath, sha256, sha256Path, sumsPath };
   } finally {
     fs.rmSync(stageRoot, { recursive: true, force: true });
   }
@@ -338,6 +372,8 @@ function parseArgs(argv) {
     if (arg === "--target") opts.target = argv[++i];
     else if (arg === "--out-dir") opts.outDir = argv[++i];
     else if (arg === "--root") opts.root = argv[++i];
+    else if (arg === "--variant") opts.variant = argv[++i];
+    else if (arg === "--lite") opts.variant = "lite";
     else if (arg === "--use-existing-node-modules") opts.useExistingNodeModules = true;
     else if (arg === "--expect-tag") opts.expectTag = argv[++i];
     else throw new Error(`Unknown option: ${arg}`);
@@ -346,6 +382,12 @@ function parseArgs(argv) {
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const result = await packageRelease(parseArgs(process.argv.slice(2)));
-  console.log(`Packaged ${result.archivePath} (target=${result.target}, sha256: ${result.sha256})`);
+  const opts = parseArgs(process.argv.slice(2));
+  const variants = opts.variant === "all" ? ["full", "lite"] : [opts.variant ?? "full"];
+  for (const variant of variants) {
+    const result = await packageRelease({ ...opts, variant });
+    console.log(
+      `Packaged ${result.archivePath} (target=${result.target}, variant=${result.variant}, sha256: ${result.sha256})`,
+    );
+  }
 }

@@ -33,10 +33,16 @@ Antigravity 离线英译中插件：自动将英文**对话标题**翻译为中�
 
 在 [Releases](https://github.com/hjd-hitsz/antigravity_cn_translator/releases) 页面下载对应平台压缩包：
 
-- `antigravity-cn-translator-v<version>-linux-x64.tar.gz`
-- `antigravity-cn-translator-v<version>-win32-x64.tar.gz`
+- **完整包（供新用户首次安装，包含离线翻译模型 `weights/edge-en-zh`）**：
+  - `antigravity-cn-translator-v<version>-linux-x64.tar.gz`
+  - `antigravity-cn-translator-v<version>-win32-x64.tar.gz`
+- **轻量更新包（供老用户更新使用，不含翻译模型 `weights/edge-en-zh`）**：
+  - `antigravity-cn-translator-v<version>-linux-x64-lite.tar.gz`
+  - `antigravity-cn-translator-v<version>-win32-x64-lite.tar.gz`
 
-解压并安装：
+> 插件内置的页内自更新会在检测到本地已有完整模型权重时自动优先下载 `-lite` 更新包；若本地缺少模型则自动下载完整包。
+
+首次安装（完整包）：
 
 ```bash
 tar -xzf antigravity-cn-translator-v0.1.0-linux-x64.tar.gz
@@ -50,7 +56,13 @@ tar -xzf antigravity-cn-translator-v0.1.0-win32-x64.tar.gz
 agy plugin install antigravity-cn-translator
 ```
 
-安装后重启 Antigravity 或重启插件的 MCP 服务。
+手动覆盖更新（轻量包，直接解压覆盖已有插件目录以保留 `weights/edge-en-zh`）：
+
+```bash
+tar -xzf antigravity-cn-translator-v<version>-linux-x64-lite.tar.gz -C ~/.gemini/config/plugins
+```
+
+安装或更新后重启 Antigravity 或重启插件的 MCP 服务。
 
 ### 从源码构建
 
