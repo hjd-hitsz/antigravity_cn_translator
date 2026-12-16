@@ -95,13 +95,18 @@ server.registerTool(
     const status = await engine.status();
     const bridgeConversations = listBridgeContexts()
       .slice(0, 40)
-      .map((ctx) => ({
-        conversationId: ctx.conversationId,
-        modelName: ctx.modelName,
-        updatedAt: ctx.updatedAt,
-        lastUserInput: typeof ctx.lastUserInput === "string" ? ctx.lastUserInput.slice(0, 160) : undefined,
-        hasTranscript: Boolean(ctx.transcriptPath),
-      }));
+      .map((ctx) => {
+        const record = titles.getRecord(ctx.conversationId);
+        const title = record?.translatedTitle?.trim() || record?.originalTitle?.trim() || undefined;
+        return {
+          conversationId: ctx.conversationId,
+          modelName: ctx.modelName,
+          updatedAt: ctx.updatedAt,
+          ...(title ? { title } : {}),
+          lastUserInput: typeof ctx.lastUserInput === "string" ? ctx.lastUserInput.slice(0, 160) : undefined,
+          hasTranscript: Boolean(ctx.transcriptPath),
+        };
+      });
     const structured = {
       version: getRunningVersion(),
       platform: getTargetPlatform(),

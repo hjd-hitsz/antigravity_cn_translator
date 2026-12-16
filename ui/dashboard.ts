@@ -7,6 +7,7 @@ import type {
   UpdateCheckResult,
   UpdateInstallResult,
 } from "../src/types.js";
+import { formatConversationOption } from "./conversation-label.js";
 import { renderBilingualMarkdown, renderMarkdown } from "./markdown.js";
 
 declare const __CN_TRANSLATOR_VERSION__: string;
@@ -17,6 +18,7 @@ interface BridgeConversation {
   conversationId: string;
   modelName?: string;
   updatedAt?: string;
+  title?: string;
   lastUserInput?: string;
   hasTranscript?: boolean;
 }
@@ -311,6 +313,8 @@ async function retranslateThoughts(): Promise<void> {
   }
 }
 
+let lastTitlesSignature = "";
+
 async function refreshTitles(silent = false): Promise<void> {
   if (state.titlesLoading) return;
   state.titlesLoading = true;
@@ -318,13 +322,20 @@ async function refreshTitles(silent = false): Promise<void> {
     state.titlesError = undefined;
     render();
   }
+  let changed = false;
   try {
     const result = await callTool<TitleListResult>("titles", {
       action: "list",
       includeArchived: false,
       pageSize: 100,
     });
-    state.titles = Array.isArray(result.conversations) ? result.conversations : [];
+    const nextTitles = Array.isArray(result.conversations) ? result.conversations : [];
+    const nextSignature = JSON.stringify(
+      nextTitles.map((item) => [item.id, item.currentTitle, item.status, item.locked]),
+    );
+    changed = nextSignature !== lastTitlesSignature;
+    lastTitlesSignature = nextSignature;
+    state.titles = nextTitles;
     if (result.settings) state.titleSettings = result.settings;
     state.titlesError = undefined;
   } catch (error) {
@@ -333,7 +344,10 @@ async function refreshTitles(silent = false): Promise<void> {
     if (!silent) showToast("err", message);
   } finally {
     state.titlesLoading = false;
-    if (!silent || Boolean(state.titlesError)) render();
+    const selectFocused = document.activeElement?.id === "conversation-select";
+    if (!silent || Boolean(state.titlesError) || (changed && !selectFocused && !state.editingTitleCid)) {
+      render();
+    }
   }
 }
 
@@ -642,18 +656,20 @@ function renderTopbar(): string {
   if (state.conversationId && !conversations.some((c) => c.conversationId === state.conversationId)) {
     conversations.unshift({ conversationId: state.conversationId });
   }
+  const titleById = new Map(state.titles.map((t) => [t.id, t]));
+  let selectedTooltip = state.conversationId;
   const optionsHtml = conversations
     .map((c) => {
-      const label = c.lastUserInput?.trim()
-        ? `${c.lastUserInput.trim().slice(0, 46)}${c.lastUserInput.trim().length > 46 ? "…" : ""}`
-        : c.conversationId.slice(0, 8);
-      const selected = c.conversationId === state.conversationId ? "selected" : "";
-      return `<option value="${esc(c.conversationId)}" ${selected} title="${esc(c.conversationId)}">${esc(label)}</option>`;
+      const { label, tooltip } = formatConversationOption(c, titleById);
+      const isSelected = c.conversationId === state.conversationId;
+      if (isSelected) selectedTooltip = tooltip;
+      const selected = isSelected ? "selected" : "";
+      return `<option value="${esc(c.conversationId)}" ${selected} title="${esc(tooltip)}">${esc(label)}</option>`;
     })
     .join("");
   const selectHtml =
     conversations.length > 0
-      ? `<select id="conversation-select" class="conversation-select" aria-label="切换对话" title="${esc(state.conversationId)}">${optionsHtml}</select>`
+      ? `<select id="conversation-select" class="conversation-select" aria-label="切换对话" title="${esc(selectedTooltip)}">${optionsHtml}</select>`
       : `<span class="engine-badge">未识别当前对话</span>`;
 
   const hasUpdate = Boolean(state.updateInfo?.hasUpdate);
@@ -1197,7 +1213,10 @@ function bindEvents(): void {
     });
   });
 
-  $<HTMLButtonElement>("#refresh-thoughts-btn")?.addEventListener("click", () => void refreshThoughts());
+  $<HTMLButtonElement>("#refresh-thoughts-btn")?.addEventListener("click", () => {
+    void refreshThoughts();
+    void refreshTitles(true);
+  });
   $<HTMLButtonElement>("#retranslate-thoughts-btn")?.addEventListener("click", () => void retranslateThoughts());
   $<HTMLButtonElement>("#toggle-all-turns-btn")?.addEventListener("click", () => {
     const turns = resolveTurns(state.thoughtSnapshot);
@@ -1331,6 +1350,12 @@ app.ontoolresult = (result) => {
   if (structured && typeof structured === "object") {
     applyPanelPayload(structured as Record<string, unknown>);
     render();
+    if (
+      state.conversationId &&
+      !state.titles.some((t) => t.id === state.conversationId && t.currentTitle.trim())
+    ) {
+      void refreshTitles(true);
+    }
   }
 };
 
