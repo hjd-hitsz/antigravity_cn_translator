@@ -303,7 +303,7 @@ describe("update check and install flow", () => {
       });
       expect(result.upgraded).toBe(true);
       expect(result.installedVersion).toBe("0.2.0");
-      expect(result.method).toBe("direct-swap");
+      expect(result.method).toBe(process.platform === "win32" ? "in-place-sync" : "direct-swap");
       expect(fs.readFileSync(path.join(pluginRoot, "dist", "mcp-server.mjs"), "utf8")).toContain("upgraded");
       expect(fs.readFileSync(path.join(pluginRoot, "README.md"), "utf8")).toContain("upgraded");
       expect(progress.some((p) => p.message.includes("Verifying SHA-256"))).toBe(true);
@@ -652,7 +652,7 @@ describe("update check and install flow", () => {
       });
       expect(versionDuringBeforeInstall).toBe("0.1.0");
       expect(result.upgraded).toBe(true);
-      expect(result.method).toBe("direct-swap");
+      expect(result.method).toBe(process.platform === "win32" ? "in-place-sync" : "direct-swap");
       expect(result.installedVersion).toBe("0.2.0");
       expect(fs.readFileSync(path.join(pluginRoot, "dist", "mcp-server.mjs"), "utf8")).toContain("agy-fallback");
     } finally {
