@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   assertAllowedDownloadUrl,
   checkForUpdate,
+  cleanupStalePluginTempDirs,
   compareSemver,
   getTargetPlatform,
   inPlaceSyncPluginDir,
@@ -759,4 +760,77 @@ describe("update check and install flow", () => {
       await server.close();
     }
   });
+
+  it("cleans up stale .antigravity-cn-translator-new-* and -backup-* directories inside plugins/", () => {
+    const pluginRoot = setupPluginRoot("0.1.0", "original");
+    const pluginsDir = path.dirname(pluginRoot);
+    const staleNew = path.join(pluginsDir, ".antigravity-cn-translator-new-123-456-abc");
+    const staleBackup = path.join(pluginsDir, ".antigravity-cn-translator-backup-123-456-abc");
+    const unrelatedDir = path.join(pluginsDir, "other-plugin");
+
+    fs.mkdirSync(staleNew, { recursive: true });
+    fs.writeFileSync(path.join(staleNew, "plugin.json"), "{}", "utf8");
+    fs.mkdirSync(staleBackup, { recursive: true });
+    fs.mkdirSync(unrelatedDir, { recursive: true });
+
+    cleanupStalePluginTempDirs(pluginRoot);
+
+    expect(fs.existsSync(staleNew)).toBe(false);
+    expect(fs.existsSync(staleBackup)).toBe(false);
+    expect(fs.existsSync(unrelatedDir)).toBe(true);
+    expect(fs.existsSync(pluginRoot)).toBe(true);
+  });
+
+  it("never exposes a second plugin.json or leaves stale temp dirs in plugins/ during direct-swap", async () => {
+    const pluginRoot = setupPluginRoot("0.1.0", "original");
+    const pluginsDir = path.dirname(pluginRoot);
+    const staleNew = path.join(pluginsDir, ".antigravity-cn-translator-new-old-1");
+    fs.mkdirSync(staleNew, { recursive: true });
+    fs.writeFileSync(path.join(staleNew, "plugin.json"), "{}", "utf8");
+
+    const archive = buildArchiveTarGz("0.2.0", "clean-swap");
+    const target = getTargetPlatform();
+    const server = await startMockReleaseServer((req, res) => {
+      const url = req.url || "/";
+      if (url === "/repos/hjd-hitsz/antigravity_cn_translator/releases/latest") {
+        res.setHeader("Content-Type", "application/json");
+        res.end(
+          JSON.stringify({
+            tag_name: "v0.2.0",
+            assets: [
+              {
+                name: `antigravity-cn-translator-v0.2.0-${target}.tar.gz`,
+                browser_download_url: `${server.baseUrl}/download/archive.tar.gz`,
+                size: archive.buf.length,
+              },
+              { name: "SHA256SUMS.txt", browser_download_url: `${server.baseUrl}/download/SHA256SUMS.txt` },
+            ],
+          }),
+        );
+        return;
+      }
+      if (url === "/download/SHA256SUMS.txt") {
+        res.setHeader("Content-Type", "text/plain");
+        res.end(`${archive.sha256}  antigravity-cn-translator-v0.2.0-${target}.tar.gz\n`);
+        return;
+      }
+      if (url === "/download/archive.tar.gz") {
+        res.setHeader("Content-Length", String(archive.buf.length));
+        res.end(archive.buf);
+        return;
+      }
+      res.statusCode = 404;
+      res.end("not found");
+    });
+
+    try {
+      process.env.CN_TRANSLATOR_UPDATE_API_BASE = server.baseUrl;
+      const result = await installUpdate({ runningVersion: "0.1.0" });
+      expect(result.upgraded).toBe(true);
+      expect(fs.readdirSync(pluginsDir)).toEqual(["antigravity-cn-translator"]);
+    } finally {
+      await server.close();
+    }
+  });
 });
+

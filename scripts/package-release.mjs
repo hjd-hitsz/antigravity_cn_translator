@@ -308,6 +308,14 @@ export async function packageRelease(options = {}) {
     removeSymlinksSafely(stageDir);
     assertNoUnsafeEntries(stageDir);
 
+    if (target === "win32-x64") {
+      const stagedOrtDll = path.join(stageDir, "node_modules", "onnxruntime-node", "bin", "napi-v6", "win32", "x64", "onnxruntime.dll");
+      if (!fs.existsSync(stagedOrtDll)) {
+        throw new Error(`Missing staged onnxruntime.dll: ${stagedOrtDll}`);
+      }
+      fs.copyFileSync(stagedOrtDll, path.join(stageDir, "bin", "onnxruntime.dll"));
+    }
+
     if (process.platform !== "win32") {
       fs.chmodSync(path.join(stageDir, "dist", "mcp-server.mjs"), 0o755);
       fs.chmodSync(path.join(stageDir, "scripts", "hook-bridge.mjs"), 0o755);
@@ -325,6 +333,7 @@ export async function packageRelease(options = {}) {
       "dist/ui/dashboard.html",
       "scripts/hook-bridge.mjs",
       tokenizerRel,
+      ...(target === "win32-x64" ? ["bin/onnxruntime.dll"] : []),
       ...(includeWeights
         ? [
             "weights/edge-en-zh/manifest.json",

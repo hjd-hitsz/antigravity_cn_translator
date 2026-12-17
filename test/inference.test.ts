@@ -1,5 +1,9 @@
-import { describe, expect, it, vi } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { EdgeTranslation } from "../src/engine/inference.js";
+import { EdgeTokenizer } from "../src/engine/tokenizer.js";
 
 function createTestEngine(overrides: {
   contextLength?: number;
@@ -95,5 +99,84 @@ describe("EdgeTranslation", () => {
       "无法进一步拆分超长翻译片段 (SOURCE_EXCEEDS_CONTEXT:4>2)",
     );
     expect(seen).toEqual(["<target_language=CHS>🚀"]);
+  });
+});
+
+describe("EdgeTokenizer", () => {
+  const prevRoot = process.env.CN_TRANSLATOR_PLUGIN_ROOT;
+  const prevData = process.env.CN_TRANSLATOR_DATA_DIR;
+  let tempDir: string | undefined;
+
+  afterEach(() => {
+    if (prevRoot === undefined) delete process.env.CN_TRANSLATOR_PLUGIN_ROOT;
+    else process.env.CN_TRANSLATOR_PLUGIN_ROOT = prevRoot;
+    if (prevData === undefined) delete process.env.CN_TRANSLATOR_DATA_DIR;
+    else process.env.CN_TRANSLATOR_DATA_DIR = prevData;
+    if (tempDir) {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+      tempDir = undefined;
+    }
+  });
+
+  it("preserves stderr diagnostic instead of letting stdin EPIPE overwrite it on immediate exit", async () => {
+    if (process.platform === "win32") return;
+
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "cn-translator-tok-test-"));
+    const binDir = path.join(tempDir, "bin");
+    const dataDir = path.join(tempDir, "data");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(dataDir, { recursive: true });
+
+    const fakeTokenizer = path.join(binDir, "tokenizer-linux-x64");
+    fs.writeFileSync(
+      fakeTokenizer,
+      [
+        "#!/bin/sh",
+        'echo "The requested API version [28] is not available" >&2',
+        'echo "Failed to load onnxruntime-genai (error 1114)" >&2',
+        "exit 1",
+      ].join("\n"),
+      "utf8",
+    );
+    fs.chmodSync(fakeTokenizer, 0o755);
+
+    process.env.CN_TRANSLATOR_PLUGIN_ROOT = tempDir;
+    process.env.CN_TRANSLATOR_DATA_DIR = dataDir;
+
+    const tokenizer = new EdgeTokenizer(path.join(tempDir, "model"), path.join(tempDir, "libonnxruntime-genai.so"));
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    await expect(tokenizer.encode("ok")).rejects.toThrow(/The requested API version \[28\] is not available/);
+    await tokenizer.close();
+  });
+
+  it("preserves stderr diagnostic even when encode() writes immediately at 0ms and hits EPIPE", async () => {
+    if (process.platform === "win32") return;
+
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "cn-translator-tok-race-"));
+    const binDir = path.join(tempDir, "bin");
+    const dataDir = path.join(tempDir, "data");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(dataDir, { recursive: true });
+
+    const fakeTokenizer = path.join(binDir, "tokenizer-linux-x64");
+    fs.writeFileSync(
+      fakeTokenizer,
+      [
+        "#!/bin/sh",
+        'echo "Failed to load onnxruntime-genai.dll (error 1114)" >&2',
+        "exit 1",
+      ].join("\n"),
+      "utf8",
+    );
+    fs.chmodSync(fakeTokenizer, 0o755);
+
+    process.env.CN_TRANSLATOR_PLUGIN_ROOT = tempDir;
+    process.env.CN_TRANSLATOR_DATA_DIR = dataDir;
+
+    const tokenizer = new EdgeTokenizer(path.join(tempDir, "model"), path.join(tempDir, "libonnxruntime-genai.so"));
+    await expect(tokenizer.encode("x".repeat(65536))).rejects.toThrow(
+      /Failed to load onnxruntime-genai\.dll \(error 1114\)/,
+    );
+    await tokenizer.close();
   });
 });

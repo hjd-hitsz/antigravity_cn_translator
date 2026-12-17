@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import * as esbuild from "esbuild";
@@ -99,7 +100,21 @@ function compileTokenizer() {
   console.log("Built bin/tokenizer-linux-x64");
 }
 
+function stageWindowsOnnxRuntimeDll() {
+  if (process.platform !== "win32") return;
+  const require = createRequire(import.meta.url);
+  const ortPackageDir = path.dirname(require.resolve("onnxruntime-node/package.json"));
+  const ortDllSrc = path.join(ortPackageDir, "bin", "napi-v6", "win32", "x64", "onnxruntime.dll");
+  if (!fs.existsSync(ortDllSrc)) {
+    throw new Error(`Missing onnxruntime-node Windows runtime DLL: ${ortDllSrc}`);
+  }
+  const ortDllDest = path.join(root, "bin", "onnxruntime.dll");
+  fs.copyFileSync(ortDllSrc, ortDllDest);
+  console.log("Copied bin/onnxruntime.dll");
+}
+
 compileTokenizer();
+stageWindowsOnnxRuntimeDll();
 
 await esbuild.build({
   entryPoints: [path.join(root, "src", "server.ts")],

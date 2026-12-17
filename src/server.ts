@@ -10,7 +10,13 @@ import { getTargetPlatform } from "./engine/weights.js";
 import { ThoughtTranslator } from "./thought-translator.js";
 import { TitleTranslator } from "./title-translator.js";
 import type { ThoughtSnapshot, UpdateCheckResult } from "./types.js";
-import { checkForUpdate, getRunningVersion, installUpdate } from "./updater.js";
+import { checkForUpdate, cleanupStalePluginTempDirs, getRunningVersion, installUpdate } from "./updater.js";
+
+try {
+  cleanupStalePluginTempDirs();
+} catch {
+  // best-effort startup cleanup
+}
 
 const uiDir = path.resolve(import.meta.dirname, "ui");
 const engine = engineClient;

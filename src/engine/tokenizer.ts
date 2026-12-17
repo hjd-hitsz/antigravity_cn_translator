@@ -85,11 +85,16 @@ export class EdgeTokenizer {
       ORT_DISABLE_TELEMETRY: "1",
     };
 
+    const spawnArgs = [modelDir, runtimeLibPath];
     if (process.platform === "win32") {
       const pathKey = Object.keys(env).find((key) => key.toLowerCase() === "path") || "PATH";
       const currentPath = env[pathKey] || "";
       const merged = [path.dirname(runtimeLibPath), ortBinDir, currentPath].filter(Boolean).join(";");
       setPathCaseInsensitive(env, merged);
+      const ortDllCandidate = [path.join(ortBinDir, "onnxruntime.dll"), path.join(root, "bin", "onnxruntime.dll")].find(
+        (candidate) => fs.existsSync(candidate),
+      );
+      if (ortDllCandidate) spawnArgs.push(ortDllCandidate);
     } else {
       const runtimeLinksDir = path.join(getDataDir(), "runtime-links");
       ensureLinuxOnnxRuntimeLink(runtimeLinksDir, ortBinDir);
@@ -97,7 +102,7 @@ export class EdgeTokenizer {
       env.LD_LIBRARY_PATH = [path.dirname(runtimeLibPath), runtimeLinksDir, currentLd].filter(Boolean).join(":");
     }
 
-    this.child = spawn(binaryPath, [modelDir, runtimeLibPath], {
+    this.child = spawn(binaryPath, spawnArgs, {
       env,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
@@ -114,28 +119,47 @@ export class EdgeTokenizer {
       for (const request of this.pending.splice(0)) request.reject(error);
     };
 
+    let stdinError: Error | undefined;
     let exitTimer: ReturnType<typeof setTimeout> | undefined;
-    const failWithExit = (code: number | null, signal: NodeJS.Signals | null): void => {
+    const clearExitTimer = (): void => {
       if (exitTimer) {
         clearTimeout(exitTimer);
         exitTimer = undefined;
       }
-      fail(
-        new Error(
-          diagnostic.trim() ||
-            `翻译分词进程已退出 (code=${code ?? "null"}, signal=${signal ?? "null"})`,
-        ),
-      );
+    };
+    const failWithExit = (code: number | null, signal: NodeJS.Signals | null): void => {
+      clearExitTimer();
+      const baseMsg = `翻译分词进程已退出 (code=${code ?? "null"}, signal=${signal ?? "null"})`;
+      const detail = diagnostic.trim();
+      fail(new Error(detail || (stdinError ? `${baseMsg}: ${stdinError.message}` : baseMsg)));
     };
 
-    this.child.on("error", (err) => fail(err instanceof Error ? err : new Error(String(err))));
+    this.child.on("error", (err) => {
+      clearExitTimer();
+      fail(err instanceof Error ? err : new Error(String(err)));
+    });
     this.child.on("exit", (code, signal) => {
       if (this.error || exitTimer) return;
       exitTimer = setTimeout(() => failWithExit(code, signal), 50);
       exitTimer.unref?.();
     });
     this.child.on("close", (code, signal) => failWithExit(code, signal));
-    this.child.stdin.on("error", (err) => fail(err instanceof Error ? err : new Error(String(err))));
+    this.child.stdin.on("error", (err) => {
+      const normalized = err instanceof Error ? err : new Error(String(err));
+      if (this.error) return;
+      stdinError = normalized;
+      if (!exitTimer) {
+        exitTimer = setTimeout(() => {
+          if (this.error) return;
+          if (this.child.exitCode !== null || this.child.signalCode !== null) {
+            failWithExit(this.child.exitCode, this.child.signalCode);
+            return;
+          }
+          fail(new Error(diagnostic.trim() || normalized.message));
+        }, 100);
+        exitTimer.unref?.();
+      }
+    });
     this.child.stdout.on("data", (bytes: Buffer) => {
       this.buffer = this.buffer.length > 0 ? Buffer.concat([this.buffer, bytes]) : bytes;
       while (this.buffer.length >= 4) {
@@ -160,7 +184,12 @@ export class EdgeTokenizer {
     header.writeUInt32LE(input.length, 1);
     return new Promise<Buffer>((resolve, reject) => {
       this.pending.push({ resolve, reject });
-      this.child.stdin.write(Buffer.concat([header, input]));
+      try {
+        this.child.stdin.write(Buffer.concat([header, input]));
+      } catch (err) {
+        const normalized = err instanceof Error ? err : new Error(String(err));
+        this.child.stdin.emit("error", normalized);
+      }
     });
   }
 

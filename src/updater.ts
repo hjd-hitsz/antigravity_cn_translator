@@ -1484,6 +1484,35 @@ function isPathEqualOrInside(candidatePath: string, rootPath: string): boolean {
   return Boolean(rel) && !rel.startsWith("..") && !path.isAbsolute(rel);
 }
 
+export function cleanupStalePluginTempDirs(pluginRoot = getPluginRoot()): void {
+  const resolvedRoot = path.resolve(pluginRoot);
+  if (path.basename(resolvedRoot) !== PLUGIN_NAME) return;
+  const parentDir = path.dirname(resolvedRoot);
+  if (!fs.existsSync(parentDir)) return;
+
+  const rootExists = fs.existsSync(resolvedRoot);
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(parentDir);
+  } catch {
+    return;
+  }
+
+  for (const entry of entries) {
+    const isNewTemp = entry.startsWith(".antigravity-cn-translator-new-");
+    const isBackupTemp = entry.startsWith(".antigravity-cn-translator-backup-");
+    if (!isNewTemp && !(isBackupTemp && rootExists)) continue;
+    const target = path.join(parentDir, entry);
+    try {
+      if (fs.lstatSync(target).isDirectory()) {
+        fs.rmSync(target, { recursive: true, force: true });
+      }
+    } catch {
+      // best-effort cleanup
+    }
+  }
+}
+
 export async function installUpdate(opts?: {
   force?: boolean;
   runningVersion?: string;
@@ -1679,76 +1708,96 @@ export async function installUpdate(opts?: {
           throw new Error("Refusing direct-swap upgrade on a Git repository checkout.");
         }
 
-        const parentDir = path.dirname(check.pluginRoot);
-        fs.mkdirSync(parentDir, { recursive: true });
-        const suffix = `${Date.now()}-${process.pid}-${crypto.randomUUID().slice(0, 6)}`;
-        const siblingNew = path.join(parentDir, `.antigravity-cn-translator-new-${suffix}`);
-        const siblingBackup = path.join(parentDir, `.antigravity-cn-translator-backup-${suffix}`);
-
-        fs.cpSync(extractedPluginDir, siblingNew, { recursive: true, preserveTimestamps: true });
-        if (process.platform !== "win32") {
-          fs.chmodSync(path.join(siblingNew, "dist", "mcp-server.mjs"), 0o755);
-          fs.chmodSync(path.join(siblingNew, "scripts", "hook-bridge.mjs"), 0o755);
-          const tokenizer = path.join(siblingNew, "bin", "tokenizer-linux-x64");
-          if (fs.existsSync(tokenizer)) fs.chmodSync(tokenizer, 0o755);
-        }
+        cleanupStalePluginTempDirs(check.pluginRoot);
 
         const hadExisting = fs.existsSync(check.pluginRoot);
-        let movedOldToBackup = false;
-        let renameBackupErr: unknown;
-
-        if (hadExisting) {
-          for (let attempt = 1; attempt <= 3; attempt++) {
-            try {
-              fs.renameSync(check.pluginRoot, siblingBackup);
-              movedOldToBackup = true;
-              break;
-            } catch (err) {
-              renameBackupErr = err;
-              const code = (err as NodeJS.ErrnoException)?.code;
-              if (!isLockErrorCode(code) || attempt === 3) break;
-              await sleepWithAbort(200, opts?.signal);
-            }
-          }
-        }
-
-        if (hadExisting && !movedOldToBackup) {
-          fs.rmSync(siblingNew, { recursive: true, force: true });
-          const lockCode = (renameBackupErr as NodeJS.ErrnoException)?.code;
-          if (isLockErrorCode(lockCode) && fs.existsSync(check.pluginRoot)) {
-            inPlaceSyncPluginDir(extractedPluginDir, check.pluginRoot);
-            method = "in-place-sync";
-          } else {
-            throw renameBackupErr instanceof Error ? renameBackupErr : new Error(String(renameBackupErr));
-          }
+        if (process.platform === "win32" && hadExisting) {
+          inPlaceSyncPluginDir(extractedPluginDir, check.pluginRoot);
+          method = "in-place-sync";
         } else {
+          const parentDir = path.dirname(check.pluginRoot);
+          fs.mkdirSync(parentDir, { recursive: true });
+          const suffix = `${Date.now()}-${process.pid}-${crypto.randomUUID().slice(0, 6)}`;
+          const siblingNew = path.join(parentDir, `.antigravity-cn-translator-new-${suffix}`);
+          const siblingBackup = path.join(parentDir, `.antigravity-cn-translator-backup-${suffix}`);
+          const extractedManifestPath = path.resolve(extractedPluginDir, "plugin.json");
+
           try {
-            fs.renameSync(siblingNew, check.pluginRoot);
-            if (hadExisting) fs.rmSync(siblingBackup, { recursive: true, force: true });
-            const afterManifest = readPluginManifest(check.pluginRoot);
-            if (afterManifest.version !== installedManifest.version) {
-              throw new Error(
-                `Direct-swap upgrade completed but ${check.pluginRoot}/plugin.json version is v${afterManifest.version} (expected v${installedManifest.version}).`,
-              );
+            fs.cpSync(extractedPluginDir, siblingNew, {
+              recursive: true,
+              preserveTimestamps: true,
+              // Never expose a second plugin.json inside plugins/ while staging.
+              filter: (src) => path.resolve(src) !== extractedManifestPath,
+            });
+            if (process.platform !== "win32") {
+              fs.chmodSync(path.join(siblingNew, "dist", "mcp-server.mjs"), 0o755);
+              fs.chmodSync(path.join(siblingNew, "scripts", "hook-bridge.mjs"), 0o755);
+              const tokenizer = path.join(siblingNew, "bin", "tokenizer-linux-x64");
+              if (fs.existsSync(tokenizer)) fs.chmodSync(tokenizer, 0o755);
             }
-            method = "direct-swap";
-          } catch (swapErr) {
-            if (hadExisting && fs.existsSync(siblingBackup) && !fs.existsSync(check.pluginRoot)) {
-              try {
-                fs.renameSync(siblingBackup, check.pluginRoot);
-              } catch {
-                // best-effort rollback
+
+            let movedOldToBackup = false;
+            let renameBackupErr: unknown;
+
+            if (hadExisting) {
+              for (let attempt = 1; attempt <= 3; attempt++) {
+                try {
+                  fs.renameSync(check.pluginRoot, siblingBackup);
+                  movedOldToBackup = true;
+                  break;
+                } catch (err) {
+                  renameBackupErr = err;
+                  const code = (err as NodeJS.ErrnoException)?.code;
+                  if (!isLockErrorCode(code) || attempt === 3) break;
+                  await sleepWithAbort(200, opts?.signal);
+                }
               }
             }
-            fs.rmSync(siblingNew, { recursive: true, force: true });
-            const code = (swapErr as NodeJS.ErrnoException)?.code;
-            if (isLockErrorCode(code)) {
-              const agyPrefix = agyError ? `agy CLI failed (${agyError}); ` : "";
-              throw new Error(
-                `${agyPrefix}Failed to replace ${check.pluginRoot} because files are locked (${code}). Close Antigravity or stop running MCP processes and retry.`,
-              );
+
+            if (hadExisting && !movedOldToBackup) {
+              fs.rmSync(siblingNew, { recursive: true, force: true });
+              const lockCode = (renameBackupErr as NodeJS.ErrnoException)?.code;
+              if (isLockErrorCode(lockCode) && fs.existsSync(check.pluginRoot)) {
+                inPlaceSyncPluginDir(extractedPluginDir, check.pluginRoot);
+                method = "in-place-sync";
+              } else {
+                throw renameBackupErr instanceof Error ? renameBackupErr : new Error(String(renameBackupErr));
+              }
+            } else {
+              try {
+                fs.renameSync(siblingNew, check.pluginRoot);
+                fs.copyFileSync(extractedManifestPath, path.join(check.pluginRoot, "plugin.json"));
+                if (hadExisting) fs.rmSync(siblingBackup, { recursive: true, force: true });
+                const afterManifest = readPluginManifest(check.pluginRoot);
+                if (afterManifest.version !== installedManifest.version) {
+                  throw new Error(
+                    `Direct-swap upgrade completed but ${check.pluginRoot}/plugin.json version is v${afterManifest.version} (expected v${installedManifest.version}).`,
+                  );
+                }
+                method = "direct-swap";
+              } catch (swapErr) {
+                if (hadExisting && fs.existsSync(siblingBackup) && !fs.existsSync(check.pluginRoot)) {
+                  try {
+                    fs.renameSync(siblingBackup, check.pluginRoot);
+                  } catch {
+                    // best-effort rollback
+                  }
+                }
+                const code = (swapErr as NodeJS.ErrnoException)?.code;
+                if (isLockErrorCode(code)) {
+                  const agyPrefix = agyError ? `agy CLI failed (${agyError}); ` : "";
+                  throw new Error(
+                    `${agyPrefix}Failed to replace ${check.pluginRoot} because files are locked (${code}). Close Antigravity or stop running MCP processes and retry.`,
+                  );
+                }
+                throw swapErr;
+              }
             }
-            throw swapErr;
+          } finally {
+            fs.rmSync(siblingNew, { recursive: true, force: true });
+            if (fs.existsSync(check.pluginRoot)) {
+              fs.rmSync(siblingBackup, { recursive: true, force: true });
+            }
           }
         }
       }

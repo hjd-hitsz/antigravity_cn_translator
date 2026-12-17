@@ -146,6 +146,41 @@ static char *wide_to_utf8(const wchar_t *wide) {
   }
   return utf8;
 }
+#ifndef LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR
+#define LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR 0x00000100
+#endif
+#ifndef LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
+#define LOAD_LIBRARY_SEARCH_DEFAULT_DIRS 0x00001000
+#endif
+
+static HMODULE load_dll_with_dir(const wchar_t *dll_path) {
+  HMODULE mod = LoadLibraryExW(
+      dll_path,
+      NULL,
+      LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+  if (!mod) {
+    mod = LoadLibraryW(dll_path);
+  }
+  return mod;
+}
+
+static void preload_sibling_ort_dll(void) {
+  wchar_t exe_path[32768];
+  DWORD n = GetModuleFileNameW(NULL, exe_path, (DWORD)(sizeof(exe_path) / sizeof(exe_path[0])));
+  if (n == 0 || n >= sizeof(exe_path) / sizeof(exe_path[0])) return;
+  wchar_t *slash = wcsrchr(exe_path, L'\\');
+  wchar_t *fslash = wcsrchr(exe_path, L'/');
+  if (fslash && (!slash || fslash > slash)) slash = fslash;
+  if (!slash) return;
+  size_t prefix_len = (size_t)(slash - exe_path + 1);
+  const wchar_t *dll_name = L"onnxruntime.dll";
+  size_t dll_name_len = wcslen(dll_name);
+  if (prefix_len + dll_name_len + 1 > sizeof(exe_path) / sizeof(exe_path[0])) return;
+  memcpy(exe_path + prefix_len, dll_name, (dll_name_len + 1) * sizeof(wchar_t));
+  if (GetFileAttributesW(exe_path) != INVALID_FILE_ATTRIBUTES) {
+    (void)load_dll_with_dir(exe_path);
+  }
+}
 #endif
 
 int main(int argc, char **argv) {
@@ -156,8 +191,8 @@ int main(int argc, char **argv) {
 
   int wargc = 0;
   wchar_t **wargv = parse_wide_cmdline(GetCommandLineW(), &wargc);
-  if (!wargv || wargc != 3) {
-    fprintf(stderr, "Usage: tokenizer <model-dir> <libonnxruntime-genai>\n");
+  if (!wargv || (wargc != 3 && wargc != 4)) {
+    fprintf(stderr, "Usage: tokenizer <model-dir> <libonnxruntime-genai> [onnxruntime-dll]\n");
     if (wargv) {
       for (int i = 0; i < wargc; i++) free(wargv[i]);
       free(wargv);
@@ -171,7 +206,22 @@ int main(int argc, char **argv) {
     free(wargv);
     return 1;
   }
-  HMODULE library = LoadLibraryW(wargv[2]);
+  if (wargc == 4 && wargv[3][0] != L'\0') {
+    HMODULE ort_lib = load_dll_with_dir(wargv[3]);
+    if (!ort_lib) {
+      DWORD err = GetLastError();
+      char *ort_utf8 = wide_to_utf8(wargv[3]);
+      fprintf(stderr, "Failed to load %s (error %lu)\n", ort_utf8 ? ort_utf8 : "<onnxruntime>", (unsigned long)err);
+      free(ort_utf8);
+      free(model_dir_utf8);
+      for (int i = 0; i < wargc; i++) free(wargv[i]);
+      free(wargv);
+      return 1;
+    }
+  } else {
+    preload_sibling_ort_dll();
+  }
+  HMODULE library = load_dll_with_dir(wargv[2]);
   if (!library) {
     DWORD err = GetLastError();
     char *lib_utf8 = wide_to_utf8(wargv[2]);
