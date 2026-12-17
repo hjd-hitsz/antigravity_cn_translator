@@ -125,8 +125,16 @@ async function handle(message: WorkerRequest): Promise<unknown> {
       }
       const instance = engine;
       if (!instance) throw new Error("翻译模型尚未就绪");
-      const translated = await instance.translate(text);
-      results.push(translated.text);
+      try {
+        const translated = await instance.translate(text);
+        results.push(translated.text);
+      } catch (error) {
+        if (!instance.isHealthy()) {
+          engine = undefined;
+          await instance.close().catch(() => undefined);
+        }
+        throw error;
+      }
     }
     return results;
   }

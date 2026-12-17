@@ -67,6 +67,10 @@ export class EdgeTokenizer {
   private error: Error | null = null;
   private closed = false;
 
+  get fatalError(): Error | null {
+    return this.error;
+  }
+
   constructor(modelDir: string, runtimeLibPath: string) {
     const root = getPluginRootDir();
     const binaryName = process.platform === "win32" ? "tokenizer-win32-x64.exe" : "tokenizer-linux-x64";
@@ -110,15 +114,27 @@ export class EdgeTokenizer {
       for (const request of this.pending.splice(0)) request.reject(error);
     };
 
-    this.child.on("error", (err) => fail(err instanceof Error ? err : new Error(String(err))));
-    this.child.on("exit", (code, signal) =>
+    let exitTimer: ReturnType<typeof setTimeout> | undefined;
+    const failWithExit = (code: number | null, signal: NodeJS.Signals | null): void => {
+      if (exitTimer) {
+        clearTimeout(exitTimer);
+        exitTimer = undefined;
+      }
       fail(
         new Error(
           diagnostic.trim() ||
             `翻译分词进程已退出 (code=${code ?? "null"}, signal=${signal ?? "null"})`,
         ),
-      ),
-    );
+      );
+    };
+
+    this.child.on("error", (err) => fail(err instanceof Error ? err : new Error(String(err))));
+    this.child.on("exit", (code, signal) => {
+      if (this.error || exitTimer) return;
+      exitTimer = setTimeout(() => failWithExit(code, signal), 50);
+      exitTimer.unref?.();
+    });
+    this.child.on("close", (code, signal) => failWithExit(code, signal));
     this.child.stdin.on("error", (err) => fail(err instanceof Error ? err : new Error(String(err))));
     this.child.stdout.on("data", (bytes: Buffer) => {
       this.buffer = this.buffer.length > 0 ? Buffer.concat([this.buffer, bytes]) : bytes;

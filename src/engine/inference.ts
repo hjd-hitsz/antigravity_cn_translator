@@ -64,6 +64,10 @@ export class EdgeTranslation {
   private encoder!: ort.InferenceSession;
   private decoder!: ort.InferenceSession;
 
+  isHealthy(): boolean {
+    return Boolean(this.tokenizer && !this.tokenizer.fatalError && this.encoder && this.decoder);
+  }
+
   async load(modelDir: string, runtimeLibPath: string): Promise<void> {
     this.ort = ort;
     this.config = JSON.parse(await readFile(path.join(modelDir, "config.json"), "utf8")) as ModelConfig;
@@ -88,6 +92,7 @@ export class EdgeTranslation {
         path.join(modelDir, this.generation.model.decoder.filename || "decoder.onnx"),
         options,
       );
+      await this.encode("ok");
     } catch (error) {
       await this.close();
       throw error;
@@ -99,8 +104,8 @@ export class EdgeTranslation {
     return [...(await this.tokenizer.encode(`${prefix}${text}`)), this.config.eos_id];
   }
 
-  async translateSegment(text: string): Promise<TranslateSegmentResult> {
-    const ids = await this.encode(text);
+  async translateSegment(text: string, precomputedIds?: number[]): Promise<TranslateSegmentResult> {
+    const ids = precomputedIds ?? (await this.encode(text));
     const contextLength = this.generation.model.context_length;
     if (ids.length > contextLength) {
       throw new Error(`SOURCE_EXCEEDS_CONTEXT:${ids.length}>${contextLength}`);
@@ -238,34 +243,35 @@ export class EdgeTranslation {
   ): Promise<{ text: string; segments: TranslateSegmentResult[] }> {
     signal?.throwIfAborted();
 
+    let lastLimitReason: string | undefined;
     if (content.length <= SEGMENT_CHAR_LIMIT) {
-      let withinContext = false;
-      try {
-        const ids = await this.encode(content);
-        withinContext = ids.length <= this.generation.model.context_length;
-      } catch {
-        withinContext = false;
-      }
-      if (withinContext) {
+      const ids = await this.encode(content);
+      if (ids.length <= this.generation.model.context_length) {
         try {
-          const result = await this.translateSegment(content);
+          const result = await this.translateSegment(content, ids);
           return { text: result.text, segments: [result] };
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           if (!message.startsWith("SOURCE_EXCEEDS_CONTEXT") && message !== "DECODER_LIMIT_REACHED") {
             throw error;
           }
+          lastLimitReason = message;
         }
+      } else {
+        lastLimitReason = `SOURCE_EXCEEDS_CONTEXT:${ids.length}>${this.generation.model.context_length}`;
       }
     }
 
     const parts = this.splitForTranslation(content);
     if (parts.length <= 1) {
-      if (content.length <= 1) {
-        throw new Error("无法进一步拆分超长翻译片段");
+      const chars = Array.from(content);
+      if (chars.length <= 1) {
+        throw new Error(
+          lastLimitReason ? `无法进一步拆分超长翻译片段 (${lastLimitReason})` : "无法进一步拆分超长翻译片段",
+        );
       }
-      const midpoint = Math.max(1, Math.floor(content.length / 2));
-      const pieces = [content.slice(0, midpoint), content.slice(midpoint)];
+      const midpoint = Math.max(1, Math.floor(chars.length / 2));
+      const pieces = [chars.slice(0, midpoint).join(""), chars.slice(midpoint).join("")];
       const segments: TranslateSegmentResult[] = [];
       let combined = "";
       for (const piece of pieces) {

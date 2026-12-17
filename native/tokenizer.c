@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <io.h>
 #include <fcntl.h>
+#include <wchar.h>
 #else
 #include <dlfcn.h>
 #endif
@@ -71,22 +72,126 @@ static uint32_t read_u32(const unsigned char *bytes) {
          ((uint32_t)bytes[2] << 16) | ((uint32_t)bytes[3] << 24);
 }
 
-int main(int argc, char **argv) {
-  if (argc != 3) {
-    fprintf(stderr, "Usage: tokenizer <model-dir> <libonnxruntime-genai>\n");
-    return 1;
+#ifdef _WIN32
+static wchar_t **parse_wide_cmdline(const wchar_t *cmdline, int *out_argc) {
+  int cap = 8;
+  int count = 0;
+  wchar_t **args = (wchar_t **)malloc((size_t)cap * sizeof(wchar_t *));
+  if (!args) return NULL;
+  const wchar_t *p = cmdline;
+  while (*p) {
+    while (*p == L' ' || *p == L'\t') p++;
+    if (!*p) break;
+    size_t len = wcslen(p);
+    wchar_t *buf = (wchar_t *)malloc((len + 1) * sizeof(wchar_t));
+    if (!buf) {
+      for (int i = 0; i < count; i++) free(args[i]);
+      free(args);
+      return NULL;
+    }
+    size_t out = 0;
+    bool in_quotes = false;
+    while (*p) {
+      size_t backslashes = 0;
+      while (*p == L'\\') {
+        backslashes++;
+        p++;
+      }
+      if (*p == L'"') {
+        for (size_t i = 0; i < backslashes / 2; i++) buf[out++] = L'\\';
+        if (backslashes % 2 == 0) {
+          if (in_quotes && p[1] == L'"') {
+            buf[out++] = L'"';
+            p += 2;
+          } else {
+            in_quotes = !in_quotes;
+            p++;
+          }
+        } else {
+          buf[out++] = L'"';
+          p++;
+        }
+      } else {
+        for (size_t i = 0; i < backslashes; i++) buf[out++] = L'\\';
+        if (!*p || (!in_quotes && (*p == L' ' || *p == L'\t'))) break;
+        buf[out++] = *p++;
+      }
+    }
+    buf[out] = L'\0';
+    if (count >= cap) {
+      cap *= 2;
+      wchar_t **next = (wchar_t **)realloc(args, (size_t)cap * sizeof(wchar_t *));
+      if (!next) {
+        free(buf);
+        for (int i = 0; i < count; i++) free(args[i]);
+        free(args);
+        return NULL;
+      }
+      args = next;
+    }
+    args[count++] = buf;
   }
+  *out_argc = count;
+  return args;
+}
 
+static char *wide_to_utf8(const wchar_t *wide) {
+  int needed = WideCharToMultiByte(CP_UTF8, 0, wide, -1, NULL, 0, NULL, NULL);
+  if (needed <= 0) return NULL;
+  char *utf8 = (char *)malloc((size_t)needed);
+  if (!utf8) return NULL;
+  if (WideCharToMultiByte(CP_UTF8, 0, wide, -1, utf8, needed, NULL, NULL) <= 0) {
+    free(utf8);
+    return NULL;
+  }
+  return utf8;
+}
+#endif
+
+int main(int argc, char **argv) {
 #ifdef _WIN32
   _setmode(_fileno(stdin), _O_BINARY);
   _setmode(_fileno(stdout), _O_BINARY);
   _putenv_s("ORT_DISABLE_TELEMETRY", "1");
-  HMODULE library = LoadLibraryA(argv[2]);
-  if (!library) {
-    fprintf(stderr, "Failed to load %s (error %lu)\n", argv[2], (unsigned long)GetLastError());
+
+  int wargc = 0;
+  wchar_t **wargv = parse_wide_cmdline(GetCommandLineW(), &wargc);
+  if (!wargv || wargc != 3) {
+    fprintf(stderr, "Usage: tokenizer <model-dir> <libonnxruntime-genai>\n");
+    if (wargv) {
+      for (int i = 0; i < wargc; i++) free(wargv[i]);
+      free(wargv);
+    }
     return 1;
   }
+  char *model_dir_utf8 = wide_to_utf8(wargv[1]);
+  if (!model_dir_utf8) {
+    fprintf(stderr, "Failed to encode model-dir as UTF-8\n");
+    for (int i = 0; i < wargc; i++) free(wargv[i]);
+    free(wargv);
+    return 1;
+  }
+  HMODULE library = LoadLibraryW(wargv[2]);
+  if (!library) {
+    DWORD err = GetLastError();
+    char *lib_utf8 = wide_to_utf8(wargv[2]);
+    fprintf(stderr, "Failed to load %s (error %lu)\n", lib_utf8 ? lib_utf8 : "<runtime>", (unsigned long)err);
+    free(lib_utf8);
+    free(model_dir_utf8);
+    for (int i = 0; i < wargc; i++) free(wargv[i]);
+    free(wargv);
+    return 1;
+  }
+  for (int i = 0; i < wargc; i++) free(wargv[i]);
+  free(wargv);
+  (void)argc;
+  (void)argv;
 #else
+  if (argc != 3) {
+    fprintf(stderr, "Usage: tokenizer <model-dir> <libonnxruntime-genai>\n");
+    return 1;
+  }
+  const char *model_dir_utf8 = argv[1];
   setenv("ORT_DISABLE_TELEMETRY", "1", 1);
   void *library = dlopen(argv[2], RTLD_NOW | RTLD_LOCAL);
   if (!library) {
@@ -99,12 +204,19 @@ int main(int argc, char **argv) {
 #ifdef _WIN32
   {
     FARPROC proc = GetProcAddress(library, "OgaResultGetError");
-    if (!proc) return 1;
+    if (!proc) {
+      fprintf(stderr, "Missing tokenizer symbol: OgaResultGetError\n");
+      free(model_dir_utf8);
+      return 1;
+    }
     memcpy(&result_error, &proc, sizeof(result_error));
   }
 #else
   *(void **)(&result_error) = dlsym(library, "OgaResultGetError");
-  if (!result_error) return 1;
+  if (!result_error) {
+    fprintf(stderr, "Missing tokenizer symbol: OgaResultGetError\n");
+    return 1;
+  }
 #endif
 
   LOAD_SYMBOL(OgaCreateTokenizerFromPath, OgaResult *, (const char *, OgaTokenizer **));
@@ -122,7 +234,10 @@ int main(int argc, char **argv) {
   OgaSetTelemetryEnabled(false);
 
   OgaTokenizer *tokenizer = NULL;
-  check(OgaCreateTokenizerFromPath(argv[1], &tokenizer));
+  check(OgaCreateTokenizerFromPath(model_dir_utf8, &tokenizer));
+#ifdef _WIN32
+  free(model_dir_utf8);
+#endif
 
   unsigned char header[5];
   while (fread(header, 1, sizeof(header), stdin) == sizeof(header)) {
