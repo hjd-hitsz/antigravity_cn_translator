@@ -1,7 +1,7 @@
 {
   "name": "antigravity-cn-translator",
-  "version": "0.1.9",
-  "description": "Offline Chinese translator for Antigravity conversation titles and live chain-of-thought summaries",
+  "version": "0.2.0",
+  "description": "Offline Chinese translator for Antigravity conversation titles and full execution/reasoning trajectories",
   "license": "Apache-2.0",
   "type": "module",
   "engines": {

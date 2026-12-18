@@ -2,11 +2,11 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "antigravity-cn-translator",
   "displayName": "CN Translator",
-  "version": "0.1.9",
-  "description": "离线本地翻译引擎：自动将 Antigravity 英文对话标题翻译为中文，并在右侧边栏实时翻译思维链摘要，支持 GitHub Releases 页内检测与一键自更新。",
+  "version": "0.2.0",
+  "description": "离线本地翻译引擎：自动将 Antigravity 英文对话标题翻译为中文，并在右侧边栏实时翻译完整推理与工具调用轨迹（thinking、阶段聚焦与工具摘要），支持 GitHub Releases 页内检测与一键自更新。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "打开 CN Translator 中文翻译面板，查看当前对话的思维链中文翻译",
+    "打开 CN Translator 中文翻译面板，查看当前对话的完整轨迹中文翻译",
     "把现有的英文对话标题批量翻译成中文",
     "检查 CN Translator 插件是否有新版本并展示更新内容"
   ],
