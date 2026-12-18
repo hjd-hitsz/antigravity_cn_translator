@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { TranslationEngine } from "../src/engine/client.js";
-import { ThoughtTranslator, extractUserPromptText } from "../src/thought-translator.js";
+import { ThoughtTranslator, decodeToolArgs, extractUserPromptText } from "../src/thought-translator.js";
 
 interface MockEngineController {
   engine: TranslationEngine;
@@ -337,5 +337,277 @@ describe("ThoughtTranslator", () => {
     expect(snapshot.turns[1].turnIndex).toBe(2);
     expect(snapshot.turns[1].userPrompt).toBe("Second question from full transcript");
     expect(snapshot.turns[1].entries.map((e) => e.stepIndex)).toEqual([11, 12]);
+  });
+
+  it("decodes JSON-encoded tool args, pairs GENERIC results, preserves tool-only steps, and skips translating file paths", async () => {
+    expect(
+      decodeToolArgs({
+        Path: "\"/home/user/.config/Code/User/settings.json\"",
+        StartLine: "1",
+        EndLine: "18",
+        toolSummary: "\"inspect ports and configs\"",
+      }),
+    ).toEqual({
+      Path: "/home/user/.config/Code/User/settings.json",
+      StartLine: 1,
+      EndLine: 18,
+      toolSummary: "inspect ports and configs",
+    });
+
+    const logsDir = path.join(tempDir, "brain", "conv-traj", ".system_generated", "logs");
+    const convTranscript = path.join(logsDir, "transcript.jsonl");
+    const convFullTranscript = path.join(logsDir, "transcript_full.jsonl");
+
+    writeJsonLines(convTranscript, [
+      {
+        type: "USER_INPUT",
+        step_index: 0,
+        created_at: "2026-12-17T18:00:00Z",
+        content: "<USER_REQUEST>\nFix remote listen address\n</USER_REQUEST>",
+      },
+      {
+        type: "PLANNER_RESPONSE",
+        step_index: 1,
+        created_at: "2026-12-17T18:00:02Z",
+        thinking: "Checking SSH and local config first.",
+        tool_calls: [
+          {
+            name: "update_focus",
+            args: { focus: "\"Checking Strata startup history\"" },
+          },
+          {
+            name: "run_command",
+            args: {
+              CommandLine: "\"ssh 10.249.135.10 ls\"",
+              toolSummary: "\"inspect ports, configs, and sudo/SSH\"",
+            },
+          },
+        ],
+      },
+      {
+        type: "GENERIC",
+        step_index: 2,
+        created_at: "2026-12-17T18:00:08Z",
+        content: "Created At: 2026-12-17T18:00:08Z\nCompleted At: 2026-12-17T18:00:08Z\n\nFocus updated.",
+      },
+      {
+        type: "GENERIC",
+        step_index: 3,
+        created_at: "2026-12-17T18:00:08Z",
+        content: "Created At: 2026-12-17T18:00:08Z\nCompleted At: 2026-12-17T18:00:10Z\n\nCommand exited with code 0.",
+      },
+      {
+        // Tool-only PLANNER_RESPONSE (no thinking field)
+        type: "PLANNER_RESPONSE",
+        step_index: 4,
+        created_at: "2026-12-17T18:00:11Z",
+        tool_calls: [
+          {
+            name: "read_file",
+            args: {
+              Path: "\"/home/user/.config/Code/User/settings.json\"",
+              StartLine: "1",
+              EndLine: "18",
+            },
+          },
+          {
+            name: "run_command",
+            args: {
+              CommandLine: "\"cat /etc/strata/profile.json\"",
+              toolSummary: "\"read Strata profile JSON\"",
+            },
+          },
+        ],
+      },
+      {
+        type: "GENERIC",
+        step_index: 5,
+        created_at: "2026-12-17T18:00:11Z",
+        content: "Created At: 2026-12-17T18:00:11Z\nCompleted At: 2026-12-17T18:00:11Z\n\n{}",
+      },
+      {
+        type: "GENERIC",
+        step_index: 6,
+        status: "ERROR",
+        created_at: "2026-12-17T18:00:12Z",
+        content: "Created At: 2026-12-17T18:00:12Z\nCompleted At: 2026-12-17T18:00:13Z\n\nCommand exited with code 1.",
+      },
+      {
+        // Truncated tool_calls + background task linking + edit_file
+        type: "PLANNER_RESPONSE",
+        step_index: 7,
+        created_at: "2026-12-17T18:00:14Z",
+        truncated_fields: ["tool_calls"],
+        tool_calls: [
+          {
+            name: "run_command",
+            args: { toolSummary: "\"inspect 135.10 systemd user<truncated 20 bytes>\"" },
+          },
+        ],
+      },
+      {
+        type: "GENERIC",
+        step_index: 8,
+        created_at: "2026-12-17T18:00:14Z",
+        content: "Created At: 2026-12-17T18:00:14Z\nCompleted At: 2026-12-17T18:00:14Z\n\nTask running with task id: task-bg-1",
+      },
+      {
+        type: "PLANNER_RESPONSE",
+        step_index: 9,
+        created_at: "2026-12-17T18:00:18Z",
+        tool_calls: [
+          {
+            name: "manage_task",
+            args: { Action: "\"status\"", TaskId: "\"task-bg-1\"", toolSummary: "\"Check task status\"" },
+          },
+          {
+            name: "run_command",
+            args: { toolSummary: "\"read Strata profile JSON\"" }, // duplicate to test deduplication
+          },
+          {
+            name: "edit_file",
+            args: {
+              Path: "\"~/.config/systemd/user/strata-forward.service\"",
+              Description: "\"Configure socat forwarding service\"",
+            },
+          },
+        ],
+      },
+      {
+        type: "GENERIC",
+        step_index: 10,
+        created_at: "2026-12-17T18:00:18Z",
+        content: "Created At: 2026-12-17T18:00:18Z\nCompleted At: 2026-12-17T18:00:22Z\n\nTask finished with exit code 0.",
+      },
+      {
+        type: "GENERIC",
+        step_index: 11,
+        created_at: "2026-12-17T18:00:22Z",
+        content: "Created At: 2026-12-17T18:00:22Z\nCompleted At: 2026-12-17T18:00:22Z\n\nCommand exited with code 0.",
+      },
+      {
+        type: "GENERIC",
+        step_index: 12,
+        created_at: "2026-12-17T18:00:22Z",
+        content: "Created At: 2026-12-17T18:00:22Z\nCompleted At: 2026-12-17T18:00:23Z\n\nEdited.",
+      },
+    ]);
+
+    writeJsonLines(convFullTranscript, [
+      {
+        type: "PLANNER_RESPONSE",
+        step_index: 7,
+        created_at: "2026-12-17T18:00:14Z",
+        tool_calls: [
+          {
+            name: "run_command",
+            args: {
+              CommandLine: "\"ssh 10.249.135.10 systemctl --user list-units\"",
+              toolSummary: "\"inspect 135.10 systemd user and socat\"",
+            },
+          },
+        ],
+      },
+    ]);
+
+    const mock = createMockEngine("译");
+    const translator = new ThoughtTranslator({
+      dataDir: process.env.CN_TRANSLATOR_DATA_DIR,
+      engine: mock.engine,
+      transcriptPathOverride: convTranscript,
+    });
+
+    const snapshot = await translator.getSnapshot("conv-traj");
+    expect(snapshot.status).toBe("ready");
+    expect(snapshot.totalSteps).toBe(1);
+    expect(snapshot.totalTrajectoryItems).toBe(8);
+    expect(snapshot.turns).toHaveLength(1);
+
+    const groups = snapshot.turns[0].focusGroups!;
+    expect(groups).toHaveLength(1);
+    const group = groups[0];
+    expect(group.originalTitle).toBe("Checking Strata startup history");
+    expect(group.translatedTitle).toBe("译(Checking Strata startup history)");
+    expect(group.durationSec).toBe(21); // 18:00:02 -> 18:00:23
+    expect(group.items).toHaveLength(8);
+
+    // 1. Thinking item with estimated durationSec (18:00:02 -> 18:00:08 = 6s)
+    expect(group.items[0].kind).toBe("thinking");
+    if (group.items[0].kind === "thinking") {
+      expect(group.items[0].durationSec).toBe(6);
+      expect(group.items[0].sections[0].translatedBody).toBe("译(Checking SSH and local config first.)");
+    }
+
+    // 2. run_command
+    expect(group.items[1]).toMatchObject({
+      kind: "tool",
+      verb: "已运行",
+      translatedSummary: "译(inspect ports, configs, and sudo/SSH)",
+      exitCode: 0,
+      durationSec: 2,
+      state: "translated",
+    });
+
+    // 3. read_file (tool-only step, NOT translated)
+    expect(group.items[2]).toMatchObject({
+      kind: "tool",
+      category: "read",
+      verb: "已阅读",
+      targetLabel: "settings.json",
+      lineRange: "#L1-18",
+      needsTranslation: false,
+      state: "original",
+    });
+
+    // 4. Failed run_command (exit code 1)
+    expect(group.items[3]).toMatchObject({
+      kind: "tool",
+      verb: "已运行",
+      translatedSummary: "译(read Strata profile JSON)",
+      exitCode: 1,
+      failed: true,
+    });
+
+    // 5. Recovered truncated tool_calls from transcript_full.jsonl
+    expect(group.items[4]).toMatchObject({
+      kind: "tool",
+      verb: "已运行",
+      originalSummary: "inspect 135.10 systemd user and socat",
+      translatedSummary: "译(inspect 135.10 systemd user and socat)",
+    });
+
+    // 6. manage_task linked to background task summary & detected completion
+    expect(group.items[5]).toMatchObject({
+      kind: "tool",
+      category: "task",
+      verb: "已完成任务",
+      originalSummary: "inspect 135.10 systemd user and socat",
+      translatedSummary: "译(inspect 135.10 systemd user and socat)",
+    });
+
+    // 8. edit_file preserving basename + translating description
+    expect(group.items[7]).toMatchObject({
+      kind: "tool",
+      category: "edit",
+      verb: "已编辑",
+      targetLabel: "strata-forward.service",
+      translatedSummary: "译(Configure socat forwarding service)",
+    });
+
+    // Ensure high-priority call deduplicated repeated summaries and never sent file paths
+    const highCall = mock.calls.find((c) => c.priority === "high");
+    expect(highCall).toBeDefined();
+    expect(highCall!.texts.filter((t) => t === "read Strata profile JSON")).toHaveLength(1);
+    expect(highCall!.texts.some((t) => t.includes("settings.json"))).toBe(false);
+
+    // Second fetch should hit disk cache with zero engine calls
+    const offline = createMockEngine("离线");
+    const cached = await new ThoughtTranslator({
+      dataDir: process.env.CN_TRANSLATOR_DATA_DIR,
+      engine: offline.engine,
+      transcriptPathOverride: convTranscript,
+    }).getSnapshot("conv-traj", { translate: false });
+    expect(offline.calls).toHaveLength(0);
+    expect(cached.turns[0].focusGroups![0].translatedTitle).toBe("译(Checking Strata startup history)");
   });
 });

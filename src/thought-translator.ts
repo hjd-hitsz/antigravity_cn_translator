@@ -15,7 +15,16 @@ import {
   needsTranslation,
   translateMarkdown,
 } from "./markdown-translator.js";
-import type { ThoughtEntry, ThoughtSection, ThoughtSnapshot, ThoughtTurn } from "./types.js";
+import type {
+  ThoughtEntry,
+  ThoughtSection,
+  ThoughtSnapshot,
+  ThoughtTurn,
+  TrajectoryFocusGroup,
+  TrajectoryItem,
+  TrajectoryThinkingItem,
+  TrajectoryToolItem,
+} from "./types.js";
 
 interface CacheEntry {
   translated: string;
@@ -27,15 +36,23 @@ interface CacheDiskData {
   entries?: Record<string, CacheEntry | string>;
 }
 
+interface RawToolCall {
+  id?: string;
+  name?: string;
+  args?: Record<string, unknown> | string;
+}
+
 interface RawTranscriptRow {
   type?: string;
   step_index?: number;
   created_at?: string;
   model?: string;
+  status?: string;
+  error?: string | null;
   content?: string | null;
   thinking?: string | null;
   truncated_fields?: string[];
-  tool_calls?: Array<{ name?: string }>;
+  tool_calls?: RawToolCall[];
 }
 
 interface TurnPromptContext {
@@ -46,12 +63,33 @@ interface TurnPromptContext {
   userCreatedAt?: string;
 }
 
+interface ParsedGenericOutput {
+  createdAtMs?: number;
+  completedAtMs?: number;
+  durationSec?: number;
+  exitCode?: number;
+  failed: boolean;
+  taskId?: string;
+  taskCompleted?: boolean;
+  outputBody: string;
+}
+
+interface ParsedToolCall {
+  name: string;
+  args: Record<string, unknown>;
+  output?: ParsedGenericOutput;
+}
+
 interface ParsedPlannerRow {
   stepIndex: number;
   createdAt?: string;
+  createdAtMs?: number;
   model?: string;
   thinking: string;
   toolNames: string[];
+  toolCalls: ParsedToolCall[];
+  thinkingDurationSec?: number;
+  activeFocusBeforeStep?: string;
   turn: TurnPromptContext;
 }
 
@@ -89,15 +127,510 @@ class MissingCacheError extends Error {
 }
 
 const DEFAULT_MAX_CACHE = 5000;
+const DEFAULT_MAX_STEPS = 200;
 
 function safePrefix(prefix: string, text: string): string {
   const hash = crypto.createHash("sha256").update(text, "utf8").digest("hex");
   return `${prefix}:${hash}`;
 }
 
-function cacheKey(text: string): string {
-  const normalized = text.trim();
-  return crypto.createHash("sha256").update(normalized, "utf8").digest("hex");
+function parseTimestampMs(raw: unknown): number | undefined {
+  if (typeof raw !== "string" || !raw.trim()) return undefined;
+  const ms = Date.parse(raw.trim());
+  return Number.isFinite(ms) ? ms : undefined;
+}
+
+function decodeScalarOrJson(value: unknown): unknown {
+  if (typeof value !== "string") return value;
+  const trimmed = value.trim();
+  if (!trimmed) return value;
+  const first = trimmed[0];
+  if (
+    first === '"' ||
+    first === "{" ||
+    first === "[" ||
+    trimmed === "true" ||
+    trimmed === "false" ||
+    trimmed === "null" ||
+    /^-?\d+(?:\.\d+)?$/.test(trimmed)
+  ) {
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      return value;
+    }
+  }
+  return value;
+}
+
+export function decodeToolArgs(rawArgs: unknown): Record<string, unknown> {
+  let obj: unknown = rawArgs;
+  if (typeof obj === "string") {
+    try {
+      obj = JSON.parse(obj);
+    } catch {
+      return {};
+    }
+  }
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return {};
+  const decoded: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(obj as Record<string, unknown>)) {
+    decoded[key] = decodeScalarOrJson(val);
+  }
+  return decoded;
+}
+
+function normalizeArgKey(key: string): string {
+  return key.toLowerCase().replace(/[_-]/g, "");
+}
+
+function getArg(args: Record<string, unknown>, ...keys: string[]): unknown {
+  for (const key of keys) {
+    if (key in args && args[key] !== undefined && args[key] !== null) {
+      return args[key];
+    }
+  }
+  const normalizedTargets = keys.map(normalizeArgKey);
+  for (const [argKey, argVal] of Object.entries(args)) {
+    if (argVal === undefined || argVal === null) continue;
+    const norm = normalizeArgKey(argKey);
+    if (normalizedTargets.includes(norm)) return argVal;
+  }
+  return undefined;
+}
+
+function getArgString(args: Record<string, unknown>, ...keys: string[]): string {
+  const val = getArg(args, ...keys);
+  if (typeof val === "string") return val.trim();
+  if (typeof val === "number" || typeof val === "boolean") return String(val);
+  return "";
+}
+
+function getArgNumber(args: Record<string, unknown>, ...keys: string[]): number | undefined {
+  const val = getArg(args, ...keys);
+  if (typeof val === "number" && Number.isFinite(val)) return val;
+  if (typeof val === "string" && /^-?\d+(?:\.\d+)?$/.test(val.trim())) {
+    const num = Number(val.trim());
+    return Number.isFinite(num) ? num : undefined;
+  }
+  return undefined;
+}
+
+function extractBasename(filePath: string): string {
+  const cleaned = filePath.trim().replace(/[\\/]+$/, "");
+  if (!cleaned) return "";
+  const parts = cleaned.split(/[\\/]/);
+  return parts[parts.length - 1] || cleaned;
+}
+
+function formatLineRange(start?: number, end?: number): string | undefined {
+  if (start !== undefined && start > 0 && end !== undefined && end >= start) {
+    return end === start ? `#L${start}` : `#L${start}-${end}`;
+  }
+  if (start !== undefined && start > 0) {
+    return `#L${start}`;
+  }
+  return undefined;
+}
+
+function cleanTrajectoryLabel(raw: string): string {
+  let value = String(raw ?? "")
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+  if (!value) return "";
+  const pairs: Array<[string, string]> = [
+    ['"', '"'],
+    ["'", "'"],
+    ["“", "”"],
+    ["「", "」"],
+  ];
+  for (const [open, close] of pairs) {
+    if (value.length > 2 && value.startsWith(open) && value.endsWith(close)) {
+      value = value.slice(open.length, value.length - close.length).trim();
+    }
+  }
+  value = value.replace(/[\s。．.]+$/u, "").trim();
+  return value;
+}
+
+function hasTruncatedToolArgs(toolCalls?: RawToolCall[]): boolean {
+  if (!Array.isArray(toolCalls)) return false;
+  return toolCalls.some((call) => {
+    if (!call?.args) return false;
+    if (typeof call.args === "string") return call.args.includes("<truncated ");
+    return Object.values(call.args).some(
+      (v) => typeof v === "string" && v.includes("<truncated "),
+    );
+  });
+}
+
+function parseGenericToolOutput(row: RawTranscriptRow): ParsedGenericOutput {
+  const content = typeof row.content === "string" ? row.content : "";
+  const normalized = content.replace(/\r\n?/g, "\n");
+  const lines = normalized.split("\n");
+  let createdAtMs: number | undefined;
+  let completedAtMs: number | undefined;
+  let bodyStart = 0;
+
+  for (let i = 0; i < Math.min(lines.length, 8); i += 1) {
+    const line = lines[i];
+    const createdMatch = line.match(/^Created At:\s*(.+)$/i);
+    if (createdMatch) {
+      createdAtMs = parseTimestampMs(createdMatch[1]);
+      bodyStart = i + 1;
+      continue;
+    }
+    const completedMatch = line.match(/^Completed At:\s*(.+)$/i);
+    if (completedMatch) {
+      completedAtMs = parseTimestampMs(completedMatch[1]);
+      bodyStart = i + 1;
+      continue;
+    }
+    if (line.trim() === "" && bodyStart === i) {
+      bodyStart = i + 1;
+      continue;
+    }
+    if (bodyStart > 0) break;
+  }
+
+  if (createdAtMs === undefined) {
+    createdAtMs = parseTimestampMs(row.created_at);
+  }
+  let durationSec: number | undefined;
+  if (createdAtMs !== undefined && completedAtMs !== undefined && completedAtMs >= createdAtMs) {
+    durationSec = Math.round(((completedAtMs - createdAtMs) / 1000) * 100) / 100;
+  }
+
+  const outputBody = lines.slice(bodyStart).join("\n").trim();
+  const exitMatch = normalized.match(/(?:Command\s+)?[Ee]xited with code (-?\d+)/);
+  const exitCode = exitMatch ? Number(exitMatch[1]) : undefined;
+  const rowFailed =
+    row.status === "ERROR" ||
+    (typeof row.error === "string" && row.error.trim().length > 0) ||
+    (exitCode !== undefined && exitCode !== 0);
+
+  const taskIdMatch = normalized.match(/(?:task\s*id|Task ID)\s*:\s*([^\s,)\]]+)/i);
+  const taskId = taskIdMatch ? taskIdMatch[1].trim() : undefined;
+  const taskCompleted =
+    /(?:finished|completed|exited with code)/i.test(outputBody) &&
+    !/still running|in progress/i.test(outputBody);
+
+  return {
+    createdAtMs,
+    completedAtMs,
+    durationSec,
+    exitCode,
+    failed: rowFailed,
+    taskId,
+    taskCompleted,
+    outputBody,
+  };
+}
+
+function classifyToolCall(
+  call: ParsedToolCall,
+  stepIndex: number,
+  callIndex: number,
+  createdAt: string | undefined,
+  taskSummaryById: Map<string, string>,
+):
+  | { kind: "focus"; focusTitle: string }
+  | { kind: "skip" }
+  | { kind: "tool"; item: TrajectoryToolItem } {
+  const toolName = call.name.trim();
+  const lower = toolName.toLowerCase();
+  const args = call.args;
+  const output = call.output;
+  const baseId = `step-${stepIndex}-tool-${callIndex}`;
+
+  const makeTool = (
+    fields: Omit<TrajectoryToolItem, "kind" | "id" | "stepIndex" | "callIndex" | "toolName" | "state" | "createdAt">,
+  ): { kind: "tool"; item: TrajectoryToolItem } => ({
+    kind: "tool",
+    item: {
+      kind: "tool",
+      id: baseId,
+      stepIndex,
+      callIndex,
+      toolName,
+      createdAt,
+      exitCode: output?.exitCode,
+      failed: output?.failed || undefined,
+      durationSec: output?.durationSec,
+      state: "original",
+      ...fields,
+    },
+  });
+
+  if (lower === "update_focus") {
+    const focusTitle = getArgString(args, "focus", "title", "summary");
+    if (!focusTitle) return { kind: "skip" };
+    return { kind: "focus", focusTitle };
+  }
+
+  if (lower === "update_steps") {
+    const rawSteps = getArg(args, "steps");
+    let title = "";
+    if (Array.isArray(rawSteps)) {
+      const inProgress = rawSteps.find(
+        (s) => s && typeof s === "object" && (s as { status?: unknown }).status === "in_progress",
+      ) as { title?: unknown } | undefined;
+      const done = [...rawSteps]
+        .reverse()
+        .find((s) => s && typeof s === "object" && (s as { status?: unknown }).status === "done") as
+        | { title?: unknown }
+        | undefined;
+      const candidate = inProgress?.title ?? done?.title;
+      if (typeof candidate === "string") title = candidate.trim();
+    }
+    if (!title) title = getArgString(args, "toolSummary", "toolAction");
+    if (!title) return { kind: "skip" };
+    return makeTool({
+      category: "task",
+      verb: "已更新计划",
+      originalSummary: title,
+      translatedSummary: needsTranslation(title) ? undefined : title,
+      needsTranslation: needsTranslation(title),
+    });
+  }
+
+  if (lower === "run_command" || lower === "run_shell_command") {
+    const summary = getArgString(args, "toolSummary", "toolAction", "Description");
+    const cmdLine = getArgString(args, "CommandLine", "command").replace(/\s+/g, " ").trim();
+    const cmdPreview = cmdLine.length > 100 ? `${cmdLine.slice(0, 99)}…` : cmdLine;
+    if (output?.taskId && (summary || cmdPreview)) {
+      taskSummaryById.set(output.taskId, summary || cmdPreview);
+    }
+    if (summary) {
+      const translate = needsTranslation(summary);
+      return makeTool({
+        category: "command",
+        verb: "已运行",
+        originalSummary: summary,
+        translatedSummary: translate ? undefined : summary,
+        needsTranslation: translate,
+      });
+    }
+    return makeTool({
+      category: "command",
+      verb: "已运行",
+      targetLabel: cmdPreview || toolName,
+      needsTranslation: false,
+    });
+  }
+
+  if (
+    lower === "read_file" ||
+    lower === "view_file" ||
+    lower === "view_file_outline" ||
+    lower === "view_code_item"
+  ) {
+    const rawPath = getArgString(args, "Path", "AbsolutePath", "File", "targetFile");
+    const targetLabel = rawPath ? extractBasename(rawPath) : toolName;
+    const start = getArgNumber(args, "StartLine", "start_line");
+    const end = getArgNumber(args, "EndLine", "end_line");
+    return makeTool({
+      category: "read",
+      verb: "已阅读",
+      targetLabel,
+      lineRange: formatLineRange(start, end),
+      needsTranslation: false,
+    });
+  }
+
+  if (
+    lower === "edit_file" ||
+    lower === "replace_file_content" ||
+    lower === "multi_replace_file_content"
+  ) {
+    const rawPath = getArgString(args, "Path", "TargetFile", "AbsolutePath");
+    const targetLabel = rawPath ? extractBasename(rawPath) : toolName;
+    const summary = getArgString(args, "toolSummary", "toolAction", "Description", "Instruction");
+    const translate = Boolean(summary) && needsTranslation(summary);
+    return makeTool({
+      category: "edit",
+      verb: "已编辑",
+      targetLabel,
+      originalSummary: summary || undefined,
+      translatedSummary: summary && !translate ? summary : undefined,
+      needsTranslation: translate,
+    });
+  }
+
+  if (lower === "write_file" || lower === "write_to_file") {
+    const rawPath = getArgString(args, "Path", "TargetFile", "AbsolutePath");
+    const targetLabel = rawPath ? extractBasename(rawPath) : toolName;
+    const summary = getArgString(args, "toolSummary", "toolAction", "Description");
+    const translate = Boolean(summary) && needsTranslation(summary);
+    return makeTool({
+      category: "write",
+      verb: "已写入",
+      targetLabel,
+      originalSummary: summary || undefined,
+      translatedSummary: summary && !translate ? summary : undefined,
+      needsTranslation: translate,
+    });
+  }
+
+  if (lower === "list_dir") {
+    const dir = getArgString(args, "DirectoryPath", "Path");
+    return makeTool({
+      category: "search",
+      verb: "已列出",
+      targetLabel: (dir ? extractBasename(dir) || dir : "") || toolName,
+      needsTranslation: false,
+    });
+  }
+
+  if (lower === "find_by_name") {
+    const pattern = getArgString(args, "Pattern", "query");
+    const dir = getArgString(args, "SearchDirectory", "Path");
+    return makeTool({
+      category: "search",
+      verb: "已查找",
+      targetLabel: pattern || (dir ? extractBasename(dir) || dir : "") || toolName,
+      needsTranslation: false,
+    });
+  }
+
+  if (lower === "grep_search") {
+    const query = getArgString(args, "Query", "Pattern");
+    return makeTool({
+      category: "search",
+      verb: "已搜索",
+      targetLabel: query || toolName,
+      needsTranslation: false,
+    });
+  }
+
+  if (lower === "manage_task" || lower === "command_status" || lower === "send_command_input") {
+    const action = getArgString(args, "Action").toLowerCase();
+    const taskId = getArgString(args, "TaskId", "CommandId");
+    let verb = "已检查任务";
+    if (action === "kill") verb = "已终止任务";
+    else if (action === "send_input" || lower === "send_command_input") verb = "已发送任务输入";
+    else if (action === "list") verb = "已列出任务";
+    else if (output?.taskCompleted) verb = "已完成任务";
+
+    const linkedSummary = action !== "list" && taskId ? taskSummaryById.get(taskId) : undefined;
+    const rawSummary = linkedSummary || getArgString(args, "toolSummary", "toolAction");
+    if (rawSummary) {
+      const translate = needsTranslation(rawSummary);
+      return makeTool({
+        category: "task",
+        verb,
+        originalSummary: rawSummary,
+        translatedSummary: translate ? undefined : rawSummary,
+        needsTranslation: translate,
+      });
+    }
+    return makeTool({
+      category: "task",
+      verb,
+      targetLabel: taskId || undefined,
+      needsTranslation: false,
+    });
+  }
+
+  if (lower === "search_web" || lower === "google_search") {
+    const queriesVal = getArg(args, "queries");
+    const firstQuery =
+      Array.isArray(queriesVal) && typeof queriesVal[0] === "string" ? queriesVal[0].trim() : "";
+    const summary = getArgString(args, "toolSummary", "toolAction", "query") || firstQuery;
+    const translate = Boolean(summary) && needsTranslation(summary);
+    return makeTool({
+      category: "web",
+      verb: "已搜索网页",
+      originalSummary: summary || undefined,
+      translatedSummary: summary && !translate ? summary : undefined,
+      targetLabel: !summary ? toolName : undefined,
+      needsTranslation: translate,
+    });
+  }
+
+  if (lower === "browse" || lower === "read_url_content") {
+    const summary = getArgString(args, "toolSummary", "toolAction");
+    const urlsVal = getArg(args, "urls");
+    const firstUrl =
+      getArgString(args, "Url", "url") ||
+      (Array.isArray(urlsVal) && typeof urlsVal[0] === "string" ? urlsVal[0].trim() : "");
+    const translate = Boolean(summary) && needsTranslation(summary);
+    return makeTool({
+      category: "web",
+      verb: "已浏览网页",
+      originalSummary: summary || undefined,
+      translatedSummary: summary && !translate ? summary : undefined,
+      targetLabel: !summary ? firstUrl || toolName : undefined,
+      needsTranslation: translate,
+    });
+  }
+
+  if (lower === "invoke_subagent" || lower === "send_message" || lower === "manage_subagents") {
+    const verb =
+      lower === "invoke_subagent"
+        ? "已启动子代理"
+        : lower === "send_message"
+          ? "已发送消息"
+          : "已管理子代理";
+    let summary = getArgString(args, "toolSummary", "toolAction");
+    if (!summary && lower === "invoke_subagent") {
+      const subs = getArg(args, "Subagents");
+      if (Array.isArray(subs)) {
+        const roles = subs
+          .map((s) => (s && typeof s === "object" ? String((s as { Role?: unknown }).Role ?? "").trim() : ""))
+          .filter(Boolean);
+        if (roles.length > 0) summary = roles.join(", ");
+      }
+    }
+    const translate = Boolean(summary) && needsTranslation(summary);
+    return makeTool({
+      category: "subagent",
+      verb,
+      originalSummary: summary || undefined,
+      translatedSummary: summary && !translate ? summary : undefined,
+      targetLabel: !summary ? toolName : undefined,
+      needsTranslation: translate,
+    });
+  }
+
+  if (lower === "call_mcp_tool" || lower.startsWith("mcp_")) {
+    const serverName = getArgString(args, "ServerName");
+    const mcpToolName = getArgString(args, "ToolName");
+    const targetLabel =
+      serverName && mcpToolName
+        ? `${serverName}/${mcpToolName}`
+        : mcpToolName || toolName;
+    const summary = getArgString(args, "toolSummary", "toolAction");
+    const translate = Boolean(summary) && needsTranslation(summary);
+    return makeTool({
+      category: "mcp",
+      verb: "已调用",
+      targetLabel,
+      originalSummary: summary || undefined,
+      translatedSummary: summary && !translate ? summary : undefined,
+      needsTranslation: translate,
+    });
+  }
+
+  const summary = getArgString(args, "toolSummary", "toolAction", "Description");
+  if (summary) {
+    const translate = needsTranslation(summary);
+    return makeTool({
+      category: "other",
+      verb: "已执行",
+      originalSummary: summary,
+      translatedSummary: translate ? undefined : summary,
+      needsTranslation: translate,
+    });
+  }
+
+  return makeTool({
+    category: "other",
+    verb: "已执行",
+    targetLabel: toolName,
+    needsTranslation: false,
+  });
 }
 
 export class ThoughtTranslator {
@@ -309,9 +842,15 @@ export class ThoughtTranslator {
       turnIndex: 1,
       userPrompt: "",
     };
+    let activeFocusForTurn: string | undefined;
+    let activePlanner: ParsedPlannerRow | undefined;
+    let pendingToolCallCursor = 0;
 
     for (const row of rows) {
       if (row.type === "USER_INPUT") {
+        activePlanner = undefined;
+        pendingToolCallCursor = 0;
+        activeFocusForTurn = undefined;
         const fallbackUserIndex = userIndex;
         userIndex += 1;
         const userStepIndex =
@@ -339,7 +878,39 @@ export class ThoughtTranslator {
         continue;
       }
 
+      if (row.type === "GENERIC") {
+        if (activePlanner && pendingToolCallCursor < activePlanner.toolCalls.length) {
+          let genericRow = row;
+          const truncatedFields = Array.isArray(row.truncated_fields) ? row.truncated_fields : [];
+          if (
+            (truncatedFields.includes("content") || !row.content) &&
+            typeof row.step_index === "number" &&
+            Number.isSafeInteger(row.step_index)
+          ) {
+            loadFull();
+            const fullGeneric = fullByStep?.get(row.step_index);
+            if (fullGeneric) genericRow = fullGeneric;
+          }
+          const parsedOutput = parseGenericToolOutput(genericRow);
+          activePlanner.toolCalls[pendingToolCallCursor].output = parsedOutput;
+          if (
+            pendingToolCallCursor === 0 &&
+            activePlanner.thinking &&
+            activePlanner.createdAtMs !== undefined &&
+            parsedOutput.createdAtMs !== undefined
+          ) {
+            const diffMs = parsedOutput.createdAtMs - activePlanner.createdAtMs;
+            if (diffMs >= 1000 && diffMs < 3600_000) {
+              activePlanner.thinkingDurationSec = Math.round(diffMs / 1000);
+            }
+          }
+          pendingToolCallCursor += 1;
+        }
+        continue;
+      }
+
       if (row.type !== "PLANNER_RESPONSE") continue;
+
       const fallbackStepIndex = plannerIndex;
       plannerIndex += 1;
       const stepIndex =
@@ -349,29 +920,61 @@ export class ThoughtTranslator {
 
       const truncatedFields = Array.isArray(row.truncated_fields) ? row.truncated_fields : [];
       let thinking = typeof row.thinking === "string" ? row.thinking : "";
-      if (truncatedFields.includes("thinking") || !thinking.trim()) {
+      let rawToolCalls = Array.isArray(row.tool_calls) ? row.tool_calls : [];
+
+      const needFullThinking = truncatedFields.includes("thinking") || !thinking.trim();
+      const needFullToolCalls =
+        truncatedFields.includes("tool_calls") || hasTruncatedToolArgs(rawToolCalls);
+      if (needFullThinking || needFullToolCalls) {
         loadFull();
         const fullRow =
           fullByStep?.get(stepIndex) ?? fullPlannerRows?.[fallbackStepIndex] ?? undefined;
-        if (fullRow && typeof fullRow.thinking === "string" && fullRow.thinking.trim()) {
-          thinking = fullRow.thinking;
+        if (fullRow) {
+          if (needFullThinking && typeof fullRow.thinking === "string" && fullRow.thinking.trim()) {
+            thinking = fullRow.thinking;
+          }
+          if (needFullToolCalls && Array.isArray(fullRow.tool_calls) && fullRow.tool_calls.length > 0) {
+            rawToolCalls = fullRow.tool_calls;
+          }
         }
       }
-      if (!thinking.trim()) continue;
 
-      const toolNames = Array.isArray(row.tool_calls)
-        ? row.tool_calls
-            .map((call) => (typeof call?.name === "string" ? call.name.trim() : ""))
-            .filter(Boolean)
-        : [];
-      result.push({
+      const parsedToolCalls: ParsedToolCall[] = rawToolCalls
+        .filter((call) => typeof call?.name === "string" && call.name.trim())
+        .map((call) => ({
+          name: call.name!.trim(),
+          args: decodeToolArgs(call.args),
+        }));
+
+      if (!thinking.trim() && parsedToolCalls.length === 0) {
+        activePlanner = undefined;
+        pendingToolCallCursor = 0;
+        continue;
+      }
+
+      const createdAt = typeof row.created_at === "string" ? row.created_at : undefined;
+      const parsedRow: ParsedPlannerRow = {
         stepIndex,
-        createdAt: typeof row.created_at === "string" ? row.created_at : undefined,
+        createdAt,
+        createdAtMs: parseTimestampMs(createdAt),
         model: typeof row.model === "string" ? row.model : undefined,
         thinking,
-        toolNames,
+        toolNames: parsedToolCalls.map((call) => call.name),
+        toolCalls: parsedToolCalls,
+        activeFocusBeforeStep: activeFocusForTurn,
         turn: currentTurn,
-      });
+      };
+
+      for (const call of parsedToolCalls) {
+        if (call.name.toLowerCase() === "update_focus") {
+          const focus = getArgString(call.args, "focus", "title", "summary");
+          if (focus) activeFocusForTurn = focus;
+        }
+      }
+
+      result.push(parsedRow);
+      activePlanner = parsedRow;
+      pendingToolCallCursor = 0;
     }
     return result;
   }
@@ -406,44 +1009,245 @@ export class ThoughtTranslator {
         conversationId: cid,
         status: "empty",
         totalSteps: 0,
+        totalTrajectoryItems: 0,
         entries: [],
         turns: [],
         error: cid ? "未找到该对话的 transcript.jsonl" : "缺少 conversationId",
       };
     }
 
-    const plannerRows = this.parsePlannerRows(transcriptPath, fullTranscriptPath);
-    const allItems = plannerRows.map((row) => ({
-      turn: row.turn,
-      entry: {
-        stepIndex: row.stepIndex,
-        createdAt: row.createdAt,
-        model: row.model,
-        toolNames: row.toolNames,
-        sections: extractThoughtSections(row.thinking).map((section) => ({
-          originalHeading: section.heading,
-          translatedHeading: section.heading && !needsTranslation(section.heading) ? section.heading : "",
-          originalBody: section.body,
-          translatedBody: section.body && !needsTranslation(section.body) ? section.body : "",
-          state: "original" as ThoughtSection["state"],
-        })),
-      } satisfies ThoughtEntry,
-    }));
-
-    const totalSteps = allItems.length;
-    if (totalSteps === 0) {
+    const allPlannerRows = this.parsePlannerRows(transcriptPath, fullTranscriptPath);
+    if (allPlannerRows.length === 0) {
       return {
         conversationId: cid,
         status: "empty",
         totalSteps: 0,
+        totalTrajectoryItems: 0,
         entries: [],
         turns: [],
         transcriptPath,
       };
     }
-    const maxSteps = options.maxSteps && options.maxSteps > 0 ? Math.trunc(options.maxSteps) : 100;
-    const retainedItems = totalSteps > maxSteps ? allItems.slice(-maxSteps) : allItems;
-    const entries = retainedItems.map((item) => item.entry);
+
+    // Build task summary lookup across the full conversation before slicing.
+    const taskSummaryById = new Map<string, string>();
+    for (const row of allPlannerRows) {
+      for (const call of row.toolCalls) {
+        const lower = call.name.toLowerCase();
+        if ((lower === "run_command" || lower === "run_shell_command") && call.output?.taskId) {
+          const summary = getArgString(call.args, "toolSummary", "toolAction", "Description");
+          const cmd = getArgString(call.args, "CommandLine", "command").replace(/\s+/g, " ").trim();
+          const cmdPreview = cmd.length > 100 ? `${cmd.slice(0, 99)}…` : cmd;
+          if (summary || cmdPreview) {
+            taskSummaryById.set(call.output.taskId, summary || cmdPreview);
+          }
+        }
+      }
+    }
+
+    const totalThinkingSteps = allPlannerRows.filter((row) => row.thinking.trim().length > 0).length;
+    const maxSteps =
+      options.maxSteps && options.maxSteps > 0 ? Math.trunc(options.maxSteps) : DEFAULT_MAX_STEPS;
+    const retainedRows =
+      allPlannerRows.length > maxSteps ? allPlannerRows.slice(-maxSteps) : allPlannerRows;
+
+    const entries: ThoughtEntry[] = [];
+    const turns: ThoughtTurn[] = [];
+    const turnMap = new Map<
+      string,
+      {
+        turn: ThoughtTurn;
+        groups: Array<{
+          group: TrajectoryFocusGroup;
+          minTs?: number;
+          maxTs?: number;
+        }>;
+      }
+    >();
+
+    const allSections: ThoughtSection[] = [];
+    const allFocusGroups: TrajectoryFocusGroup[] = [];
+    const allToolItems: TrajectoryToolItem[] = [];
+    let totalRetainedItems = 0;
+
+    for (const row of retainedRows) {
+      let turnRecord = turnMap.get(row.turn.turnId);
+      if (!turnRecord) {
+        const turn: ThoughtTurn = {
+          turnId: row.turn.turnId,
+          turnIndex: row.turn.turnIndex,
+          userStepIndex: row.turn.userStepIndex,
+          userPrompt: row.turn.userPrompt,
+          userCreatedAt: row.turn.userCreatedAt,
+          entries: [],
+          focusGroups: [],
+        };
+        turnRecord = { turn, groups: [] };
+        turnMap.set(row.turn.turnId, turnRecord);
+        turns.push(turn);
+      }
+
+      const ensureGroup = (focusTitle?: string, stepIndex?: number, createdAt?: string) => {
+        const current = turnRecord!.groups[turnRecord!.groups.length - 1];
+        if (!focusTitle) {
+          if (current) return current;
+          const seededTitle = row.activeFocusBeforeStep;
+          const created: TrajectoryFocusGroup = {
+            id: `${turnRecord!.turn.turnId}-focus-${turnRecord!.groups.length}`,
+            stepIndex: stepIndex ?? row.stepIndex,
+            originalTitle: seededTitle,
+            translatedTitle:
+              seededTitle && !needsTranslation(seededTitle)
+                ? cleanTrajectoryLabel(seededTitle) || seededTitle
+                : undefined,
+            createdAt: createdAt ?? row.createdAt,
+            items: [],
+            state: seededTitle ? "original" : undefined,
+          };
+          const holder = { group: created, minTs: row.createdAtMs, maxTs: row.createdAtMs };
+          turnRecord!.groups.push(holder);
+          return holder;
+        }
+
+        if (current && current.group.items.length === 0 && !current.group.originalTitle) {
+          current.group.originalTitle = focusTitle;
+          current.group.translatedTitle = !needsTranslation(focusTitle)
+            ? cleanTrajectoryLabel(focusTitle) || focusTitle
+            : undefined;
+          current.group.stepIndex = stepIndex ?? row.stepIndex;
+          current.group.createdAt = createdAt ?? row.createdAt;
+          current.group.state = "original";
+          return current;
+        }
+
+        if (current && current.group.originalTitle === focusTitle) {
+          return current;
+        }
+
+        const nextGroup: TrajectoryFocusGroup = {
+          id: `${turnRecord!.turn.turnId}-focus-${turnRecord!.groups.length}`,
+          stepIndex: stepIndex ?? row.stepIndex,
+          originalTitle: focusTitle,
+          translatedTitle: !needsTranslation(focusTitle)
+            ? cleanTrajectoryLabel(focusTitle) || focusTitle
+            : undefined,
+          createdAt: createdAt ?? row.createdAt,
+          items: [],
+          state: "original",
+        };
+        const holder = { group: nextGroup, minTs: row.createdAtMs, maxTs: row.createdAtMs };
+        turnRecord!.groups.push(holder);
+        return holder;
+      };
+
+      const recordTs = (holder: { minTs?: number; maxTs?: number }, ts?: number) => {
+        if (ts === undefined) return;
+        if (holder.minTs === undefined || ts < holder.minTs) holder.minTs = ts;
+        if (holder.maxTs === undefined || ts > holder.maxTs) holder.maxTs = ts;
+      };
+
+      const firstFocusCall = row.toolCalls.find((call) => call.name.toLowerCase() === "update_focus");
+      if (firstFocusCall) {
+        const focusTitle = getArgString(firstFocusCall.args, "focus", "title", "summary");
+        if (focusTitle) {
+          const holder = ensureGroup(focusTitle, row.stepIndex, row.createdAt);
+          recordTs(holder, row.createdAtMs);
+          recordTs(holder, firstFocusCall.output?.completedAtMs ?? firstFocusCall.output?.createdAtMs);
+        }
+      }
+
+      if (row.thinking.trim()) {
+        const sections: ThoughtSection[] = extractThoughtSections(row.thinking).map((section) => {
+          const sec: ThoughtSection = {
+            originalHeading: section.heading,
+            translatedHeading: section.heading && !needsTranslation(section.heading) ? section.heading : "",
+            originalBody: section.body,
+            translatedBody: section.body && !needsTranslation(section.body) ? section.body : "",
+            state: "original",
+          };
+          allSections.push(sec);
+          return sec;
+        });
+
+        const entry: ThoughtEntry = {
+          stepIndex: row.stepIndex,
+          createdAt: row.createdAt,
+          model: row.model,
+          toolNames: row.toolNames,
+          sections,
+        };
+        entries.push(entry);
+        turnRecord.turn.entries.push(entry);
+
+        const thinkingItem: TrajectoryThinkingItem = {
+          kind: "thinking",
+          id: `step-${row.stepIndex}-thinking`,
+          stepIndex: row.stepIndex,
+          createdAt: row.createdAt,
+          model: row.model,
+          durationSec: row.thinkingDurationSec,
+          toolNames: row.toolNames,
+          sections,
+        };
+        const holder = ensureGroup(undefined, row.stepIndex, row.createdAt);
+        holder.group.items.push(thinkingItem);
+        recordTs(holder, row.createdAtMs);
+        totalRetainedItems += 1;
+      }
+
+      for (let callIndex = 0; callIndex < row.toolCalls.length; callIndex += 1) {
+        const call = row.toolCalls[callIndex];
+        const classified = classifyToolCall(
+          call,
+          row.stepIndex,
+          callIndex,
+          row.createdAt,
+          taskSummaryById,
+        );
+        if (classified.kind === "skip") continue;
+        if (classified.kind === "focus") {
+          const holder = ensureGroup(classified.focusTitle, row.stepIndex, row.createdAt);
+          recordTs(holder, row.createdAtMs);
+          recordTs(holder, call.output?.completedAtMs ?? call.output?.createdAtMs);
+          continue;
+        }
+        const holder = ensureGroup(undefined, row.stepIndex, row.createdAt);
+        holder.group.items.push(classified.item);
+        allToolItems.push(classified.item);
+        recordTs(holder, row.createdAtMs);
+        recordTs(holder, call.output?.createdAtMs);
+        recordTs(holder, call.output?.completedAtMs);
+        totalRetainedItems += 1;
+      }
+    }
+
+    for (const record of turnMap.values()) {
+      const nonEmptyGroups: TrajectoryFocusGroup[] = [];
+      for (const holder of record.groups) {
+        if (holder.group.items.length === 0) continue;
+        if (holder.minTs !== undefined && holder.maxTs !== undefined && holder.maxTs > holder.minTs) {
+          const diffMs = holder.maxTs - holder.minTs;
+          if (diffMs >= 1000 && diffMs < 86_400_000) {
+            holder.group.durationSec = Math.round(diffMs / 1000);
+          }
+        }
+        nonEmptyGroups.push(holder.group);
+        allFocusGroups.push(holder.group);
+      }
+      record.turn.focusGroups = nonEmptyGroups;
+    }
+
+    if (totalRetainedItems === 0 && totalThinkingSteps === 0) {
+      return {
+        conversationId: cid,
+        status: "empty",
+        totalSteps: 0,
+        totalTrajectoryItems: 0,
+        entries: [],
+        turns: [],
+        transcriptPath,
+      };
+    }
 
     let canTranslate = options.translate;
     let engineError: string | undefined;
@@ -474,60 +1278,112 @@ export class ThoughtTranslator {
     }
 
     let dirty = false;
-    const flatSections: Array<{ section: ThoughtSection; headingNeeded: boolean; bodyNeeded: boolean }> = [];
-    for (const entry of entries) {
-      for (const section of entry.sections) {
-        const headingNeeded = Boolean(section.originalHeading) && needsTranslation(section.originalHeading);
-        const bodyNeeded = Boolean(section.originalBody) && needsTranslation(section.originalBody);
-        if (!headingNeeded) section.translatedHeading = section.originalHeading;
-        if (!bodyNeeded) section.translatedBody = section.originalBody;
-        flatSections.push({ section, headingNeeded, bodyNeeded });
-      }
-    }
 
-    // Stage A: translate headings first with high priority.
-    const pendingHeadings = new Map<string, ThoughtSection[]>();
-    for (const item of flatSections) {
-      const { section, headingNeeded } = item;
-      if (!headingNeeded) continue;
-      const original = section.originalHeading;
+    // Stage A: translate headings, focus titles, and tool summaries together with high priority.
+    const pendingHigh = new Map<string, Array<(translated: string) => void>>();
+    const enqueueHigh = (original: string, apply: (translated: string) => void): boolean => {
       const cached = options.bypassCache ? undefined : this.getCached(modelVersion, original);
       if (cached) {
-        section.translatedHeading = cached;
-        continue;
+        apply(cached);
+        return true;
       }
-      const list = pendingHeadings.get(original) ?? [];
-      list.push(section);
-      pendingHeadings.set(original, list);
+      const list = pendingHigh.get(original) ?? [];
+      list.push(apply);
+      pendingHigh.set(original, list);
+      return false;
+    };
+
+    const flatSections: Array<{ section: ThoughtSection; headingNeeded: boolean; bodyNeeded: boolean }> = [];
+    for (const section of allSections) {
+      const headingNeeded = Boolean(section.originalHeading) && needsTranslation(section.originalHeading);
+      const bodyNeeded = Boolean(section.originalBody) && needsTranslation(section.originalBody);
+      if (!headingNeeded) section.translatedHeading = section.originalHeading;
+      if (!bodyNeeded) section.translatedBody = section.originalBody;
+      flatSections.push({ section, headingNeeded, bodyNeeded });
+      if (headingNeeded) {
+        enqueueHigh(section.originalHeading, (translated) => {
+          section.translatedHeading = translated.trim();
+        });
+      }
     }
 
-    let headingFailure: string | undefined;
-    if (pendingHeadings.size > 0) {
-      const headingTexts = [...pendingHeadings.keys()];
+    for (const group of allFocusGroups) {
+      const title = group.originalTitle;
+      if (!title) continue;
+      if (!needsTranslation(title)) {
+        group.translatedTitle = cleanTrajectoryLabel(title) || title;
+        group.state = "original";
+        continue;
+      }
+      const hit = enqueueHigh(title, (translated) => {
+        group.translatedTitle = cleanTrajectoryLabel(translated) || translated.trim();
+        group.state = "translated";
+      });
+      if (!hit && !options.translate) {
+        group.state = "original";
+      }
+    }
+
+    for (const toolItem of allToolItems) {
+      const summary = toolItem.originalSummary;
+      if (!toolItem.needsTranslation || !summary) {
+        toolItem.state = "original";
+        continue;
+      }
+      const hit = enqueueHigh(summary, (translated) => {
+        toolItem.translatedSummary = cleanTrajectoryLabel(translated) || translated.trim();
+        toolItem.state = "translated";
+      });
+      if (!hit && !options.translate) {
+        toolItem.state = "original";
+      }
+    }
+
+    let highFailure: string | undefined;
+    if (pendingHigh.size > 0) {
+      const highTexts = [...pendingHigh.keys()];
       if (canTranslate) {
         try {
-          const translations = await this.engine.translate(headingTexts, { priority: "high" });
-          if (!Array.isArray(translations) || translations.length !== headingTexts.length) {
-            throw new Error("标题译文数量不匹配");
+          const translations = await this.engine.translate(highTexts, { priority: "high" });
+          if (!Array.isArray(translations) || translations.length !== highTexts.length) {
+            throw new Error("摘要译文数量不匹配");
           }
-          headingTexts.forEach((original, index) => {
+          highTexts.forEach((original, index) => {
             const raw = translations[index];
             const translated = typeof raw === "string" ? raw.trim() : "";
-            if (!translated) throw new Error("标题译文为空");
+            if (!translated) throw new Error("摘要译文为空");
             if (this.setCached(modelVersion, original, translated)) dirty = true;
-            for (const section of pendingHeadings.get(original) ?? []) {
-              section.translatedHeading = translated;
+            for (const apply of pendingHigh.get(original) ?? []) {
+              apply(translated);
             }
           });
         } catch (error) {
-          headingFailure = error instanceof Error ? error.message : String(error);
+          highFailure = error instanceof Error ? error.message : String(error);
         }
       } else if (options.translate && engineError) {
-        headingFailure = engineError;
+        highFailure = engineError;
       }
     }
 
-    // Stage B: translate markdown bodies with normal priority.
+    for (const group of allFocusGroups) {
+      if (group.originalTitle && needsTranslation(group.originalTitle) && !group.translatedTitle) {
+        if (options.translate && (highFailure || engineError)) {
+          group.state = "error";
+          group.error = highFailure || engineError;
+        }
+      }
+    }
+
+    for (const toolItem of allToolItems) {
+      if (toolItem.needsTranslation && toolItem.originalSummary && !toolItem.translatedSummary) {
+        if (options.translate && (highFailure || engineError)) {
+          toolItem.state = "error";
+          toolItem.error = highFailure || engineError;
+        }
+      }
+    }
+
+    // Stage B: translate markdown thinking bodies with normal priority.
     for (const item of flatSections) {
       const { section, bodyNeeded, headingNeeded } = item;
       let bodyFailure: string | undefined;
@@ -582,7 +1438,7 @@ export class ThoughtTranslator {
         }
       }
 
-      const failure = bodyFailure || headingFailure;
+      const failure = bodyFailure || (headingNeeded && !section.translatedHeading ? highFailure : undefined);
       if (failure) {
         section.state = "error";
         section.error = failure;
@@ -602,50 +1458,29 @@ export class ThoughtTranslator {
     if (dirty) this.persistCache();
 
     let status: ThoughtSnapshot["status"] = "ready";
-    for (const entry of entries) {
-      for (const section of entry.sections) {
-        if (section.state === "error") status = "error";
-      }
-    }
-    if (status !== "error") {
-      for (const entry of entries) {
-        for (const section of entry.sections) {
-          if (section.state === "translating") {
-            status = "translating";
-            break;
-          }
-        }
-        if (status === "translating") break;
-      }
-    }
-
-    const turns: ThoughtTurn[] = [];
-    const turnMap = new Map<string, ThoughtTurn>();
-    for (const item of retainedItems) {
-      let group = turnMap.get(item.turn.turnId);
-      if (!group) {
-        group = {
-          turnId: item.turn.turnId,
-          turnIndex: item.turn.turnIndex,
-          userStepIndex: item.turn.userStepIndex,
-          userPrompt: item.turn.userPrompt,
-          userCreatedAt: item.turn.userCreatedAt,
-          entries: [],
-        };
-        turnMap.set(item.turn.turnId, group);
-        turns.push(group);
-      }
-      group.entries.push(item.entry);
+    const hasError =
+      allSections.some((s) => s.state === "error") ||
+      allFocusGroups.some((g) => g.state === "error") ||
+      allToolItems.some((t) => t.state === "error");
+    if (hasError) {
+      status = "error";
+    } else {
+      const hasTranslating =
+        allSections.some((s) => s.state === "translating") ||
+        allFocusGroups.some((g) => g.state === "translating") ||
+        allToolItems.some((t) => t.state === "translating");
+      if (hasTranslating) status = "translating";
     }
 
     return {
       conversationId: cid,
       status,
-      totalSteps,
+      totalSteps: totalThinkingSteps,
+      totalTrajectoryItems: totalRetainedItems,
       entries,
       turns,
       transcriptPath,
-      error: status === "error" ? engineError || "部分思维链翻译失败" : undefined,
+      error: status === "error" ? highFailure || engineError || "部分轨迹翻译失败" : undefined,
     };
   }
 }

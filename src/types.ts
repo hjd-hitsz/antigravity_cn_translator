@@ -94,6 +94,64 @@ export interface ThoughtEntry {
   sections: ThoughtSection[];
 }
 
+export type TrajectoryToolCategory =
+  | "command"
+  | "read"
+  | "edit"
+  | "write"
+  | "search"
+  | "task"
+  | "subagent"
+  | "web"
+  | "mcp"
+  | "other";
+
+export interface TrajectoryToolItem {
+  kind: "tool";
+  id: string;
+  stepIndex: number;
+  callIndex: number;
+  toolName: string;
+  category: TrajectoryToolCategory;
+  verb: string;
+  targetLabel?: string;
+  lineRange?: string;
+  originalSummary?: string;
+  translatedSummary?: string;
+  needsTranslation: boolean;
+  exitCode?: number;
+  failed?: boolean;
+  durationSec?: number;
+  createdAt?: string;
+  state: "translated" | "translating" | "original" | "error";
+  error?: string;
+}
+
+export interface TrajectoryThinkingItem {
+  kind: "thinking";
+  id: string;
+  stepIndex: number;
+  createdAt?: string;
+  model?: string;
+  durationSec?: number;
+  toolNames: string[];
+  sections: ThoughtSection[];
+}
+
+export type TrajectoryItem = TrajectoryThinkingItem | TrajectoryToolItem;
+
+export interface TrajectoryFocusGroup {
+  id: string;
+  stepIndex?: number;
+  originalTitle?: string;
+  translatedTitle?: string;
+  durationSec?: number;
+  createdAt?: string;
+  items: TrajectoryItem[];
+  state?: "translated" | "translating" | "original" | "error";
+  error?: string;
+}
+
 export interface ThoughtTurn {
   turnId: string;
   turnIndex: number;
@@ -101,12 +159,14 @@ export interface ThoughtTurn {
   userPrompt: string;
   userCreatedAt?: string;
   entries: ThoughtEntry[];
+  focusGroups?: TrajectoryFocusGroup[];
 }
 
 export interface ThoughtSnapshot {
   conversationId: string;
   status: "ready" | "translating" | "empty" | "error";
   totalSteps: number;
+  totalTrajectoryItems?: number;
   entries: ThoughtEntry[];
   turns: ThoughtTurn[];
   transcriptPath?: string;

@@ -30,9 +30,9 @@ const server = new McpServer(
   },
   {
     instructions: [
-      "CN Translator provides offline English→Chinese translation for Antigravity conversation titles and live chain-of-thought (PLANNER_RESPONSE.thinking) summaries.",
-      "- Call `panel` to open or refresh the right-hand Side Panel (aux_pane) or full-page dashboard (`思维链翻译`, `标题管理`, `引擎与更新`).",
-      "- Use `thoughts` to fetch translated thinking steps for the active or specified conversation (`get`), bypass cache (`retranslate`), or clear the cache (`clear_cache`).",
+      "CN Translator provides offline English→Chinese translation for Antigravity conversation titles and full execution/reasoning trajectories (PLANNER_RESPONSE.thinking, update_focus, and tool call summaries).",
+      "- Call `panel` to open or refresh the right-hand Side Panel (aux_pane) or full-page dashboard (`轨迹`, `标题`, `设置`).",
+      "- Use `thoughts` to fetch translated trajectory steps for the active or specified conversation (`get`), bypass cache (`retranslate`), or clear the cache (`clear_cache`).",
       "- Use `titles` to list conversations with translation status, preview (`dryRun: true`) or batch-translate English titles, translate/restore a single title, set a custom title, toggle per-conversation lock, or toggle automatic translation for new conversations.",
       "- Use `engine` (`status | prepare | restart | test_translate`) to manage the local ONNX translation worker.",
       "- Use `update` (`check | install`) to check GitHub Releases and perform SHA-256 verified self-upgrade.",
@@ -81,7 +81,7 @@ server.registerTool(
   {
     title: "CN Translator Panel",
     description:
-      "Open or refresh the CN Translator Side Panel (aux_pane) / full-page dashboard with Chinese thought-summary translation, conversation title management, and engine/update settings.",
+      "Open or refresh the CN Translator Side Panel (aux_pane) / full-page dashboard with Chinese full-trajectory translation, conversation title management, and engine/update settings.",
     inputSchema: {
       tab: z.enum(["thoughts", "titles", "settings"]).optional().describe("Initial tab to activate"),
       conversationId: z.string().optional().describe("Conversation UUID to inspect"),
@@ -135,21 +135,21 @@ server.registerTool(
 server.registerTool(
   "thoughts",
   {
-    title: "Translate Conversation Thinking Summaries",
+    title: "Translate Conversation Trajectory",
     description:
-      "Fetch Chinese translations of PLANNER_RESPONSE thinking steps for the active or specified conversation, bypass the cache to retranslate, or clear the translation cache.",
+      "Fetch pure-Chinese translations of the active or specified conversation's full trajectory (PLANNER_RESPONSE.thinking, update_focus, and tool call summaries), bypass the cache to retranslate, or clear the translation cache.",
     inputSchema: {
       action: z.enum(["get", "retranslate", "clear_cache"]),
       conversationId: z.string().optional().describe("Conversation UUID (defaults to active conversation)"),
       translate: z.boolean().optional().describe("Whether to translate missing texts (default true)"),
-      maxSteps: z.number().int().min(1).max(200).optional().describe("Maximum recent thinking steps to return"),
+      maxSteps: z.number().int().min(1).max(500).optional().describe("Maximum recent planner steps to return"),
     },
   },
   async ({ action, conversationId, translate, maxSteps }) => {
     if (action === "clear_cache") {
       const cleared = thoughts.clearCache();
       return {
-        content: [{ type: "text", text: `已清空思维链翻译缓存（剩余 ${cleared.cacheCount} 条）。` }],
+        content: [{ type: "text", text: `已清空轨迹翻译缓存（剩余 ${cleared.cacheCount} 条）。` }],
         structuredContent: { ...cleared } as Record<string, unknown>,
       };
     }
@@ -159,6 +159,7 @@ server.registerTool(
         conversationId: "",
         status: "empty",
         totalSteps: 0,
+        totalTrajectoryItems: 0,
         entries: [],
         turns: [],
         error: "缺少 conversationId：请打开一个对话或手动指定对话 ID。",
@@ -176,10 +177,11 @@ server.registerTool(
       (count, entry) => count + entry.sections.filter((section) => section.state === "translated").length,
       0,
     );
+    const totalItems = snapshot.totalTrajectoryItems ?? snapshot.totalSteps;
     const text =
-      snapshot.totalSteps === 0
-        ? `对话 ${cid} 暂无思维链记录${snapshot.error ? `（${snapshot.error}）` : ""}。`
-        : `对话 ${cid} 共 ${snapshot.totalSteps} 步思维链，已返回 ${snapshot.entries.length} 步（${translatedSections} 段已翻译，状态：${snapshot.status}）。`;
+      totalItems === 0
+        ? `对话 ${cid} 暂无轨迹记录${snapshot.error ? `（${snapshot.error}）` : ""}。`
+        : `对话 ${cid} 共 ${totalItems} 项轨迹（${snapshot.totalSteps} 步思考、${translatedSections} 段已翻译，状态：${snapshot.status}）。`;
     return {
       content: [{ type: "text", text }],
       structuredContent: snapshot as unknown as Record<string, unknown>,

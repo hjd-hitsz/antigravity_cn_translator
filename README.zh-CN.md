@@ -1,28 +1,28 @@
 # CN Translator (`antigravity-cn-translator`)
 
-Antigravity 离线英译中插件：自动将英文**对话标题**翻译为中文，并在右侧边栏面板（`aux_pane`）或全页仪表盘中实时翻译**思维链摘要**（`PLANNER_RESPONSE.thinking`）。
+Antigravity 离线英译中插件：自动将英文**对话标题**翻译为中文，并在右侧边栏面板（`aux_pane`）或全页仪表盘中实时翻译**完整调用与推理轨迹**（`PLANNER_RESPONSE.thinking`、阶段聚焦 `update_focus` 与工具调用摘要）。
 
 - **完全离线、零 API Key、零 Token 成本**：本地 CPU ONNX Marian-SSRU Edge 翻译模型。
 - **同时支持 Linux x64 与 Windows x64**：按平台提供原生分词器、ONNX 运行时库与独立发行包。
 - **标题自动翻译 + 批量翻译**：通过 `ConversationService.UpdateConversation` 写回中文标题，支持一键还原原始标题并锁定、单条重译与自定义标题。
-- **思维链摘要实时翻译**：读取 `transcript.jsonl`（截断字段自动回查 `transcript_full.jsonl`），保留 Markdown 代码块/行内代码/数学公式/HTML，磁盘 LRU 缓存增量翻译。
+- **完整轨迹实时翻译**：解析 `transcript.jsonl` / `transcript_full.jsonl`（思考过程、`tool_calls[].args` 与配对 `GENERIC` 执行结果），保留代码块/行内代码/文件路径/行号，磁盘 LRU 缓存增量翻译。
 - **可验证的页内自更新**：读取 GitHub Releases，按当前平台选择发行包，校验 `SHA256SUMS.txt`，优先通过 `agy plugin install`（失败回退原子目录替换）安装。
 
 ## 功能特性
 
-### 1. 思维链翻译
+### 1. 轨迹翻译（`轨迹`）
 - 官方 MCP App 侧边栏面板（`aux_pane`）+ 全页面板（`global`）。
-- 固定采用中英对照逐段显示。
-- 按步骤展示：步骤编号、模型、时间、工具徽标、Markdown 渲染。
-- 标题优先队列（对话标题、思维链小标题 `high` 优先于正文 `normal`），持久化 LRU 缓存。
+- 极简纯中文时间线：按提问 Turn 与阶段聚焦（`update_focus`）分组，思维链摘要默认展开。
+- 自动翻译英文思考正文与工具摘要（`run_command`、`manage_task`、`edit_file`、`search_web`、`invoke_subagent` 等），无需翻译的文件阅读（如 `settings.json #L1-18`）原样保留，并关联显示非零退出码。
+- 优先队列（标题、阶段聚焦、思考小标题与工具摘要 `high` 优先于正文 `normal`），持久化 LRU 缓存。
 
-### 2. 标题管理
+### 2. 标题管理（`标题`）
 - 开关控制「新对话自动中文标题」：每轮对话结束后防抖 2 秒检查，英文标题自动翻译并写回。
 - 预览待翻译（dry-run）与「一键翻译全部英文标题」。
 - 单条操作：翻译 / 重译 / 还原并锁定 / 锁定 / 解锁 / 自定义改名并锁定。
 - 在 `$PLUGIN_DATA/title-translations.json` 持久化 `{ originalTitle, translatedTitle, locked, mode }`。
 
-### 3. 引擎与更新
+### 3. 引擎与更新（`设置`）
 - 查看模型版本、分词器版本、权重路径、当前平台、缓存条数。
 - 预热模型 / 重启引擎 / 清空缓存 / 翻译测试框。
 - GitHub Releases 检测与一键升级（实时进度条、SHA-256 校验、tar 路径穿越与软链拦截）。

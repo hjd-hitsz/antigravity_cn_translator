@@ -1,14 +1,16 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
 import type {
-  ThoughtEntry,
   ThoughtSection,
   ThoughtSnapshot,
   ThoughtTurn,
+  TrajectoryFocusGroup,
+  TrajectoryThinkingItem,
+  TrajectoryToolItem,
   UpdateCheckResult,
   UpdateInstallResult,
 } from "../src/types.js";
 import { formatConversationOption } from "./conversation-label.js";
-import { renderBilingualMarkdown, renderMarkdown } from "./markdown.js";
+import { renderMarkdown } from "./markdown.js";
 
 declare const __CN_TRANSLATOR_VERSION__: string;
 
@@ -95,6 +97,8 @@ interface DashboardState {
   titleSettings: { autoTranslateTitles: boolean };
   thoughtSnapshot?: ThoughtSnapshot;
   expandedTurns: Record<string, boolean>;
+  expandedPrompts: Record<string, boolean>;
+  collapsedFocus: Record<string, boolean>;
   lastKnownLatestTurnId?: string;
   thoughtsLoading: boolean;
   thoughtsRetranslating: boolean;
@@ -131,6 +135,8 @@ const state: DashboardState = {
   cacheEntries: 0,
   titleSettings: { autoTranslateTitles: true },
   expandedTurns: {},
+  expandedPrompts: {},
+  collapsedFocus: {},
   thoughtsLoading: false,
   thoughtsRetranslating: false,
   titles: [],
@@ -266,7 +272,7 @@ async function refreshThoughts(silent = false): Promise<void> {
       action: "get",
       conversationId: state.conversationId,
       translate: true,
-      maxSteps: 60,
+      maxSteps: 200,
     });
     const signature = JSON.stringify(snapshot);
     state.thoughtsError = snapshot.status === "error" ? snapshot.error : undefined;
@@ -298,13 +304,13 @@ async function retranslateThoughts(): Promise<void> {
     const snapshot = await callTool<ThoughtSnapshot>("thoughts", {
       action: "retranslate",
       conversationId: state.conversationId,
-      maxSteps: 60,
+      maxSteps: 200,
     });
     lastThoughtsSignature = JSON.stringify(snapshot);
     syncLatestTurnExpansion(snapshot);
     state.thoughtSnapshot = snapshot;
     state.thoughtsError = snapshot.status === "error" ? snapshot.error : undefined;
-    showToast("ok", "已重新翻译当前思维链");
+    showToast("ok", "已重新翻译当前轨迹");
   } catch (error) {
     showToast("err", error instanceof Error ? error.message : String(error));
   } finally {
@@ -511,7 +517,7 @@ async function clearThoughtCache(): Promise<void> {
   try {
     const res = await callTool<{ cacheCount: number }>("thoughts", { action: "clear_cache" });
     state.cacheEntries = res.cacheCount ?? 0;
-    showToast("ok", "已清空思维链翻译缓存");
+    showToast("ok", "已清空轨迹翻译缓存");
   } catch (error) {
     showToast("err", error instanceof Error ? error.message : String(error));
   }
@@ -651,6 +657,21 @@ function engineBadge(): string {
   return `<span class="engine-badge"><span class="dot"></span>模型加载中</span>`;
 }
 
+function engineDot(): string {
+  const e = state.engine;
+  if (e.ready) {
+    const tip = `v${state.version} · 模型就绪${e.weightsDir ? ` (${e.weightsDir})` : ""}`;
+    return `<span class="engine-dot ok" title="${esc(tip)}" aria-label="模型就绪"></span>`;
+  }
+  if (e.error) {
+    return `<span class="engine-dot err" title="${esc(e.error)}" aria-label="引擎异常"></span>`;
+  }
+  if (e.weightsDir) {
+    return `<span class="engine-dot warn" title="${esc(`待预热 (${e.weightsDir})`)}" aria-label="待预热"></span>`;
+  }
+  return `<span class="engine-dot" title="模型加载中" aria-label="模型加载中"></span>`;
+}
+
 function renderTopbar(): string {
   const conversations = [...state.bridgeConversations];
   if (state.conversationId && !conversations.some((c) => c.conversationId === state.conversationId)) {
@@ -670,105 +691,179 @@ function renderTopbar(): string {
   const selectHtml =
     conversations.length > 0
       ? `<select id="conversation-select" class="conversation-select" aria-label="切换对话" title="${esc(selectedTooltip)}">${optionsHtml}</select>`
-      : `<span class="engine-badge">未识别当前对话</span>`;
+      : `<span class="traj-muted">未识别对话</span>`;
 
   const hasUpdate = Boolean(state.updateInfo?.hasUpdate);
   const pillClass = hasUpdate ? "has-update" : "";
   const pillText = state.checkingUpdate
-    ? "检查更新中…"
+    ? "检查中…"
     : hasUpdate
-      ? `有新版本 v${state.updateInfo?.latestVersion || ""}`
+      ? `v${state.updateInfo?.latestVersion || ""}`
       : state.updateInfo?.pendingRestartVersion
-        ? `v${state.updateInfo.pendingRestartVersion} 待重启`
+        ? "待重启"
         : state.updateInfo?.error
-          ? "更新检查失败"
-          : "检查更新";
-  const pillTitle = state.updateInfo?.error ? ` title="${esc(state.updateInfo.error)}"` : "";
+          ? "更新失败"
+          : "更新";
+  const pillTitle = state.updateInfo?.error
+    ? state.updateInfo.error
+    : hasUpdate
+      ? `发现新版本 v${state.updateInfo?.latestVersion || ""}`
+      : `CN Translator v${state.version} · 检查更新`;
 
   return `
     <header class="topbar">
       <div class="brand">
         <span class="brand-logo" aria-hidden="true">译</span>
         <span class="brand-title">CN Translator</span>
-        <span class="version-chip">v${esc(state.version)}</span>
+        ${engineDot()}
       </div>
-      ${engineBadge()}
-      <div class="topbar-spacer"></div>
-      ${selectHtml}
-      <button type="button" id="update-pill" class="update-pill ${pillClass}"${pillTitle}>${esc(pillText)}</button>
+      <div class="topbar-right">
+        ${selectHtml}
+        <button type="button" id="update-pill" class="update-pill ${pillClass}" title="${esc(pillTitle)}">${esc(pillText)}</button>
+      </div>
     </header>
   `;
 }
 
 function renderTabs(): string {
   const pendingTitles = state.titles.filter((t) => t.status === "pending").length;
-  const steps = state.thoughtSnapshot?.totalSteps ?? 0;
+  const actionsHtml =
+    state.tab === "thoughts"
+      ? `
+        <div class="tabs-actions">
+          <button type="button" class="traj-action-btn" id="refresh-thoughts-btn" ${state.thoughtsLoading ? "disabled" : ""}>刷新</button>
+          <button type="button" class="traj-action-btn" id="retranslate-thoughts-btn" ${state.thoughtsRetranslating || !state.conversationId ? "disabled" : ""}>${state.thoughtsRetranslating ? "重译中…" : "重译"}</button>
+        </div>
+      `
+      : "";
   return `
     <nav class="tabs-nav" role="tablist" aria-label="CN Translator 功能页签">
-      <button type="button" role="tab" class="tab-btn ${state.tab === "thoughts" ? "active" : ""}" data-tab="thoughts" aria-selected="${state.tab === "thoughts"}">
-        <span>思维链翻译</span>
-        ${steps > 0 ? `<span class="tab-count num">${steps}</span>` : ""}
-      </button>
-      <button type="button" role="tab" class="tab-btn ${state.tab === "titles" ? "active" : ""}" data-tab="titles" aria-selected="${state.tab === "titles"}">
-        <span>标题管理</span>
-        ${pendingTitles > 0 ? `<span class="tab-count num">${pendingTitles}</span>` : ""}
-      </button>
-      <button type="button" role="tab" class="tab-btn ${state.tab === "settings" ? "active" : ""}" data-tab="settings" aria-selected="${state.tab === "settings"}">
-        <span>引擎与更新</span>
-      </button>
+      <div class="tabs-group">
+        <button type="button" role="tab" class="tab-btn ${state.tab === "thoughts" ? "active" : ""}" data-tab="thoughts" aria-selected="${state.tab === "thoughts"}">
+          <span>轨迹</span>
+        </button>
+        <button type="button" role="tab" class="tab-btn ${state.tab === "titles" ? "active" : ""}" data-tab="titles" aria-selected="${state.tab === "titles"}">
+          <span>标题</span>
+          ${pendingTitles > 0 ? `<span class="tab-count num">${pendingTitles}</span>` : ""}
+        </button>
+        <button type="button" role="tab" class="tab-btn ${state.tab === "settings" ? "active" : ""}" data-tab="settings" aria-selected="${state.tab === "settings"}">
+          <span>设置</span>
+        </button>
+      </div>
+      ${actionsHtml}
     </nav>
   `;
 }
 
-function renderSection(section: ThoughtSection): string {
-  const hasOriginalHeading = Boolean(section.originalHeading);
-  const hasTranslatedHeading = Boolean(section.translatedHeading);
-  const headingBlock =
-    hasTranslatedHeading || hasOriginalHeading
-      ? `
-        <div class="bilingual-heading-pair">
-          ${hasTranslatedHeading ? `<div class="thought-heading">${esc(section.translatedHeading)}</div>` : ""}
-          ${hasOriginalHeading && section.originalHeading !== section.translatedHeading ? `<div class="thought-original-heading">${esc(section.originalHeading)}</div>` : ""}
-        </div>
-      `
-      : "";
-  let bodyBlock = "";
-  if (section.translatedBody && section.originalBody) {
-    bodyBlock = renderBilingualMarkdown(section.translatedBody, section.originalBody);
-  } else if (section.translatedBody) {
-    bodyBlock = `<div class="thought-body">${renderMarkdown(section.translatedBody)}</div>`;
-  } else if (section.originalBody) {
-    bodyBlock = `<div class="thought-original-body">${renderMarkdown(section.originalBody)}</div>`;
-  }
+function formatDuration(sec?: number): string {
+  if (typeof sec !== "number" || !Number.isFinite(sec) || sec < 1) return "";
+  const total = Math.round(sec);
+  if (total < 60) return `${total}s`;
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return s > 0 ? `${m}m ${s}s` : `${m}m`;
+}
+
+function renderSectionPureChinese(section: ThoughtSection): string {
+  const heading = section.translatedHeading || section.originalHeading;
+  const body = section.translatedBody || section.originalBody;
   return `
-    <div class="thought-section">
-      ${headingBlock}
-      ${section.state === "error" ? `<div class="section-error">翻译失败：${esc(section.error || "未知错误")}</div>` : ""}
-      ${section.state === "translating" ? `<div class="banner warn">翻译中…</div>` : ""}
-      ${bodyBlock}
+    ${heading ? `<div class="traj-think-heading">${esc(heading)}</div>` : ""}
+    ${section.state === "error" ? `<div class="section-error">翻译失败：${esc(section.error || "未知错误")}</div>` : ""}
+    ${section.state === "translating" ? `<div class="traj-muted">翻译中…</div>` : ""}
+    ${body ? `<div class="traj-think-body">${renderMarkdown(body)}</div>` : ""}
+  `;
+}
+
+function renderThinkingItem(item: TrajectoryThinkingItem): string {
+  const label =
+    typeof item.durationSec === "number" && item.durationSec >= 1
+      ? `思考了 ${Math.round(item.durationSec)} 秒`
+      : "思考";
+  return `
+    <div class="traj-think">
+      <div class="traj-think-label">${esc(label)}</div>
+      <div class="traj-think-body-wrap">
+        ${item.sections.map((section) => renderSectionPureChinese(section)).join("")}
+      </div>
     </div>
   `;
 }
 
-function renderThoughtEntry(entry: ThoughtEntry): string {
-  const toolBadges = entry.toolNames
-    .slice(0, 8)
-    .map((name) => `<span class="tool-badge">${esc(name)}</span>`)
-    .join("");
-  const moreTools = entry.toolNames.length > 8 ? `<span class="tool-badge">+${entry.toolNames.length - 8}</span>` : "";
-  const time = entry.createdAt ? formatTime(entry.createdAt) : "";
+function renderToolItem(item: TrajectoryToolItem): string {
+  const summary = item.translatedSummary || item.originalSummary || "";
+  let contentHtml = "";
+  if (item.category === "read" || item.category === "search") {
+    contentHtml = `<span class="traj-code">${esc(item.targetLabel || item.toolName)}</span>${item.lineRange ? ` <span class="traj-line">${esc(item.lineRange)}</span>` : ""}`;
+  } else if (item.category === "edit" || item.category === "write") {
+    contentHtml = `<span class="traj-code">${esc(item.targetLabel || item.toolName)}</span>${summary ? ` <span class="traj-muted">· ${esc(summary)}</span>` : ""}`;
+  } else if (item.category === "mcp" && item.targetLabel && summary) {
+    contentHtml = `<span class="traj-code">${esc(item.targetLabel)}</span> <span class="traj-muted">· ${esc(summary)}</span>`;
+  } else {
+    contentHtml = `<span>${esc(summary || item.targetLabel || item.toolName)}</span>`;
+  }
+
+  const statusHtml =
+    typeof item.exitCode === "number" && item.exitCode !== 0
+      ? ` <span class="traj-err">· 退出码 ${item.exitCode}</span>`
+      : item.failed
+        ? ` <span class="traj-err">· 失败</span>`
+        : "";
+
+  const errTitle = item.state === "error" && item.error ? ` title="${esc(item.error)}"` : "";
   return `
-    <article class="thought-step">
-      <div class="thought-step-head">
-        <span class="step-index">第 ${entry.stepIndex} 步</span>
-        ${entry.model ? `<span class="mono">${esc(entry.model)}</span>` : ""}
-        ${time ? `<span>${esc(time)}</span>` : ""}
-        <span style="flex:1 1 auto"></span>
-        ${toolBadges}${moreTools}
-      </div>
-      ${entry.sections.map((section) => renderSection(section)).join("")}
-    </article>
+    <div class="traj-tool-row"${errTitle}>
+      <span class="traj-verb">${esc(item.verb)}</span>
+      <span class="traj-tool-content">${contentHtml}${statusHtml}</span>
+    </div>
   `;
+}
+
+function renderFocusGroup(group: TrajectoryFocusGroup): string {
+  const title = group.translatedTitle || group.originalTitle || "";
+  const itemsHtml = group.items
+    .map((item) => (item.kind === "thinking" ? renderThinkingItem(item) : renderToolItem(item)))
+    .join("");
+  if (!title) {
+    return `<div class="traj-focus-items ungrouped">${itemsHtml}</div>`;
+  }
+  const expanded = !state.collapsedFocus[group.id];
+  const duration = formatDuration(group.durationSec);
+  const meta = [duration, expanded ? "⌄" : "›"].filter(Boolean).join(" ");
+  return `
+    <div class="traj-focus-group">
+      <button type="button" class="traj-focus-btn" data-focus-toggle="${esc(group.id)}" aria-expanded="${expanded}">
+        <span class="traj-focus-title">${esc(title)}</span>
+        <span class="traj-focus-meta">${esc(meta)}</span>
+      </button>
+      ${expanded ? `<div class="traj-focus-items">${itemsHtml}</div>` : ""}
+    </div>
+  `;
+}
+
+function resolveFocusGroupsForTurn(turn: ThoughtTurn): TrajectoryFocusGroup[] {
+  if (Array.isArray(turn.focusGroups) && turn.focusGroups.length > 0) {
+    return turn.focusGroups;
+  }
+  if (!Array.isArray(turn.entries) || turn.entries.length === 0) {
+    return [];
+  }
+  return [
+    {
+      id: `${turn.turnId}-fallback-focus`,
+      items: turn.entries.map(
+        (entry): TrajectoryThinkingItem => ({
+          kind: "thinking",
+          id: `step-${entry.stepIndex}-thinking`,
+          stepIndex: entry.stepIndex,
+          createdAt: entry.createdAt,
+          model: entry.model,
+          toolNames: entry.toolNames,
+          sections: entry.sections,
+        }),
+      ),
+    },
+  ];
 }
 
 function resolveTurns(snapshot?: ThoughtSnapshot): ThoughtTurn[] {
@@ -792,6 +887,7 @@ function syncLatestTurnExpansion(snapshot: ThoughtSnapshot): void {
   const latestTurnId = turns.length > 0 ? turns[turns.length - 1].turnId : undefined;
   if (latestTurnId && latestTurnId !== state.lastKnownLatestTurnId) {
     state.expandedTurns = {};
+    state.collapsedFocus = {};
     state.lastKnownLatestTurnId = latestTurnId;
   }
 }
@@ -805,29 +901,24 @@ function isTurnExpanded(turnId: string, latestTurnId: string): boolean {
 
 function renderThoughtTurn(
   turn: ThoughtTurn,
-  isLatest: boolean,
   expanded: boolean,
 ): string {
-  const badgeText = isLatest ? `当前提问 #${turn.turnIndex}` : `提问 #${turn.turnIndex}`;
   const promptText = turn.userPrompt?.trim() ? turn.userPrompt.trim() : "（未记录用户提问）";
-  const time = turn.userCreatedAt ? ` · ${formatTime(turn.userCreatedAt)}` : "";
-  const bodyHtml = expanded
-    ? `<div class="thought-turn-body">${turn.entries.map((entry) => renderThoughtEntry(entry)).join("")}</div>`
-    : "";
+  const promptExpanded = Boolean(state.expandedPrompts[turn.turnId]);
+  const time = turn.userCreatedAt ? formatTime(turn.userCreatedAt) : "";
+  const groups = expanded ? resolveFocusGroupsForTurn(turn) : [];
 
   return `
-    <section class="thought-turn ${expanded ? "expanded" : "collapsed"} ${isLatest ? "latest" : ""}">
-      <button type="button" class="thought-turn-toggle" data-turn-toggle="${esc(turn.turnId)}" aria-expanded="${expanded}">
-        <span class="turn-chevron" aria-hidden="true">${expanded ? "▾" : "▸"}</span>
-        <div class="turn-head-main">
-          <div class="turn-head-meta">
-            <span class="turn-badge ${isLatest ? "latest" : ""}">${esc(badgeText)}</span>
-            <span class="turn-meta">${turn.entries.length} 步思考${esc(time)}</span>
-          </div>
-          <div class="turn-prompt ${expanded ? "full" : "clamped"}">${esc(promptText)}</div>
-        </div>
-      </button>
-      ${bodyHtml}
+    <section class="traj-turn">
+      <div class="traj-turn-head">
+        <button type="button" class="traj-turn-toggle" data-turn-toggle="${esc(turn.turnId)}" aria-expanded="${expanded}">
+          <span aria-hidden="true">${expanded ? "▾" : "▸"}</span>
+          <span class="traj-turn-num">#${turn.turnIndex}</span>
+        </button>
+        <button type="button" class="traj-prompt-btn ${promptExpanded ? "full" : "clamped"}" data-prompt-toggle="${esc(turn.turnId)}">${esc(promptText)}</button>
+        ${time ? `<span class="traj-time">${esc(time)}</span>` : ""}
+      </div>
+      ${expanded ? `<div class="traj-turn-body">${groups.map((group) => renderFocusGroup(group)).join("")}</div>` : ""}
     </section>
   `;
 }
@@ -836,57 +927,37 @@ function renderThoughtsTab(): string {
   const snapshot = state.thoughtSnapshot;
   const turns = resolveTurns(snapshot);
   const latestTurnId = turns.length > 0 ? turns[turns.length - 1].turnId : "";
-  const anyCollapsed = turns.some((turn) => !isTurnExpanded(turn.turnId, latestTurnId));
-  const toggleAllBtn =
-    turns.length > 1
-      ? `<button type="button" class="btn btn-sm" id="toggle-all-turns-btn">${anyCollapsed ? "展开全部" : "仅看最新"}</button>`
-      : "";
 
-  const toolbar = `
-    <div class="card">
-      <div class="toolbar toolbar-between">
-        <span class="pill">中英对照</span>
-        <div class="toolbar">
-          ${toggleAllBtn}
-          <button type="button" class="btn btn-sm" id="refresh-thoughts-btn" ${state.thoughtsLoading ? "disabled" : ""}>刷新</button>
-          <button type="button" class="btn btn-sm btn-primary" id="retranslate-thoughts-btn" ${state.thoughtsRetranslating || !state.conversationId ? "disabled" : ""}>${state.thoughtsRetranslating ? "重译中…" : "重新翻译"}</button>
-        </div>
-      </div>
-    </div>
-  `;
-
-  let bodyHtml = "";
   if (!state.conversationId) {
-    bodyHtml = `
+    return `
       <div class="empty-state">
         <div class="empty-title">未识别到当前对话</div>
-        <div>开始一次对话后，插件会自动捕获当前会话并在此实时翻译思维链摘要。</div>
+        <div>开始一次对话后，插件会自动捕获当前会话并实时翻译轨迹。</div>
       </div>
     `;
-  } else if (state.thoughtsLoading && !snapshot) {
-    bodyHtml = `<div class="empty-state"><div class="empty-title">正在读取并翻译思维链…</div><div>首次加载需要预热本地 ONNX 模型。</div></div>`;
-  } else if (!snapshot || turns.length === 0) {
-    bodyHtml = `
+  }
+  if (state.thoughtsLoading && !snapshot) {
+    return `<div class="empty-state"><div class="empty-title">正在读取并翻译轨迹…</div><div>首次加载需要预热本地 ONNX 模型。</div></div>`;
+  }
+  if (!snapshot || turns.length === 0) {
+    return `
       <div class="empty-state">
-        <div class="empty-title">暂无思维链记录</div>
-        <div>${esc(snapshot?.error || "当前对话还没有包含 thinking 内容的 PLANNER_RESPONSE 记录。")}</div>
+        <div class="empty-title">暂无轨迹记录</div>
+        <div>${esc(snapshot?.error || "当前对话还没有思考或工具调用轨迹记录。")}</div>
       </div>
-    `;
-  } else {
-    const turnsHtml = turns
-      .map((turn) => {
-        const isLatest = turn.turnId === latestTurnId;
-        const expanded = isTurnExpanded(turn.turnId, latestTurnId);
-        return renderThoughtTurn(turn, isLatest, expanded);
-      })
-      .join("");
-    bodyHtml = `
-      ${state.thoughtsError ? `<div class="banner err">${esc(state.thoughtsError)}</div>` : ""}
-      <div class="thought-turn-list">${turnsHtml}</div>
     `;
   }
 
-  return `${toolbar}${bodyHtml}`;
+  const turnsHtml = turns
+    .map((turn) => {
+      const expanded = isTurnExpanded(turn.turnId, latestTurnId);
+      return renderThoughtTurn(turn, expanded);
+    })
+    .join("");
+  return `
+    ${state.thoughtsError ? `<div class="banner err">${esc(state.thoughtsError)}</div>` : ""}
+    <div class="traj-list">${turnsHtml}</div>
+  `;
 }
 
 function statusLabel(status: TitleView["status"]): string {
@@ -1182,6 +1253,8 @@ function bindEvents(): void {
       state.thoughtSnapshot = undefined;
       state.thoughtsError = undefined;
       state.expandedTurns = {};
+      state.expandedPrompts = {};
+      state.collapsedFocus = {};
       state.lastKnownLatestTurnId = undefined;
       lastThoughtsSignature = "";
       render();
@@ -1218,19 +1291,6 @@ function bindEvents(): void {
     void refreshTitles(true);
   });
   $<HTMLButtonElement>("#retranslate-thoughts-btn")?.addEventListener("click", () => void retranslateThoughts());
-  $<HTMLButtonElement>("#toggle-all-turns-btn")?.addEventListener("click", () => {
-    const turns = resolveTurns(state.thoughtSnapshot);
-    const latestTurnId = turns.length > 0 ? turns[turns.length - 1].turnId : "";
-    const anyCollapsed = turns.some((turn) => !isTurnExpanded(turn.turnId, latestTurnId));
-    if (anyCollapsed) {
-      const next: Record<string, boolean> = {};
-      for (const turn of turns) next[turn.turnId] = true;
-      state.expandedTurns = next;
-    } else {
-      state.expandedTurns = {};
-    }
-    render();
-  });
   document.querySelectorAll<HTMLButtonElement>("[data-turn-toggle]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const turnId = btn.dataset.turnToggle;
@@ -1239,6 +1299,34 @@ function bindEvents(): void {
       const latestTurnId = turns.length > 0 ? turns[turns.length - 1].turnId : "";
       const current = isTurnExpanded(turnId, latestTurnId);
       state.expandedTurns = { ...state.expandedTurns, [turnId]: !current };
+      render();
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-prompt-toggle]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const turnId = btn.dataset.promptToggle;
+      if (!turnId) return;
+      const turns = resolveTurns(state.thoughtSnapshot);
+      const latestTurnId = turns.length > 0 ? turns[turns.length - 1].turnId : "";
+      if (!isTurnExpanded(turnId, latestTurnId)) {
+        state.expandedTurns = { ...state.expandedTurns, [turnId]: true };
+      } else {
+        state.expandedPrompts = {
+          ...state.expandedPrompts,
+          [turnId]: !state.expandedPrompts[turnId],
+        };
+      }
+      render();
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-focus-toggle]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const groupId = btn.dataset.focusToggle;
+      if (!groupId) return;
+      state.collapsedFocus = {
+        ...state.collapsedFocus,
+        [groupId]: !state.collapsedFocus[groupId],
+      };
       render();
     });
   });
