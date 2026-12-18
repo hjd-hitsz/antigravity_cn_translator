@@ -118,6 +118,11 @@ export interface ThoughtTranslatorOptions {
 export interface SnapshotOptions {
   translate?: boolean;
   maxSteps?: number;
+  minStepIndex?: number;
+  latestTurnOnly?: boolean;
+  summaryOnly?: boolean;
+  transcriptPathOverride?: string;
+  artifactDirectoryPathOverride?: string;
 }
 
 class MissingCacheError extends Error {
@@ -252,6 +257,41 @@ function cleanTrajectoryLabel(raw: string): string {
   }
   value = value.replace(/[\s。．.]+$/u, "").trim();
   return value;
+}
+
+export function extractSummarySnippet(body: string, maxChars = 220): string {
+  const withoutCode = String(body ?? "")
+    .replace(/\r\n?/g, "\n")
+    .replace(/```[\s\S]*?```/g, " ")
+    .trim();
+  if (!withoutCode) return "";
+
+  const paragraphs = withoutCode
+    .split(/\n{2,}/)
+    .map((p) =>
+      p
+        .split("\n")
+        .map((line) => line.replace(/^\s*(?:[-*+]\s+|\d+[.)]\s+|>\s*|#{1,6}\s+)/, "").trim())
+        .filter(Boolean)
+        .join(" ")
+        .replace(/\s{2,}/g, " ")
+        .trim(),
+    )
+    .filter(Boolean);
+
+  const firstPara = paragraphs[0] || "";
+  if (!firstPara) return "";
+  if (firstPara.length <= maxChars) return firstPara;
+
+  const sentenceMatch = firstPara.match(/^(.{30,}?[.!?。！？])(?:\s|$)/);
+  if (sentenceMatch && sentenceMatch[1].length <= maxChars) {
+    return sentenceMatch[1].trim();
+  }
+
+  const sliced = firstPara.slice(0, maxChars - 1);
+  const lastSpace = sliced.lastIndexOf(" ");
+  const cut = lastSpace >= Math.floor(maxChars * 0.6) ? sliced.slice(0, lastSpace) : sliced;
+  return `${cut.replace(/[\s,;:，；：]+$/u, "").trimEnd()}…`;
 }
 
 function hasTruncatedToolArgs(toolCalls?: RawToolCall[]): boolean {
@@ -726,10 +766,21 @@ export class ThoughtTranslator {
     return { cleared: true, cacheCount: 0 };
   }
 
-  resolveTranscriptPaths(conversationId: string): {
+  resolveTranscriptPaths(
+    conversationId: string,
+    overrides?: { transcriptPath?: string; artifactDirectoryPath?: string },
+  ): {
     transcriptPath?: string;
     fullTranscriptPath?: string;
   } {
+    if (overrides?.transcriptPath && fs.existsSync(overrides.transcriptPath)) {
+      const fullCandidate = path.join(path.dirname(overrides.transcriptPath), "transcript_full.jsonl");
+      return {
+        transcriptPath: overrides.transcriptPath,
+        fullTranscriptPath: fs.existsSync(fullCandidate) ? fullCandidate : undefined,
+      };
+    }
+
     if (this.transcriptPathOverride && fs.existsSync(this.transcriptPathOverride)) {
       const fullCandidate = path.join(path.dirname(this.transcriptPathOverride), "transcript_full.jsonl");
       return {
@@ -740,6 +791,10 @@ export class ThoughtTranslator {
 
     const cid = conversationId.trim();
     const candidates: string[] = [];
+    if (overrides?.artifactDirectoryPath) {
+      candidates.push(path.join(overrides.artifactDirectoryPath, ".system_generated", "logs", "transcript.jsonl"));
+      candidates.push(path.join(overrides.artifactDirectoryPath, "logs", "transcript.jsonl"));
+    }
     const context = readBridgeContext(cid);
     if (context?.transcriptPath) candidates.push(context.transcriptPath);
     if (context?.artifactDirectoryPath) {
@@ -986,6 +1041,11 @@ export class ThoughtTranslator {
     return this.buildSnapshot(conversationId, {
       translate: options.translate !== false,
       maxSteps: options.maxSteps,
+      minStepIndex: options.minStepIndex,
+      latestTurnOnly: options.latestTurnOnly,
+      summaryOnly: options.summaryOnly,
+      transcriptPathOverride: options.transcriptPathOverride,
+      artifactDirectoryPathOverride: options.artifactDirectoryPathOverride,
       bypassCache: false,
     });
   }
@@ -994,16 +1054,33 @@ export class ThoughtTranslator {
     return this.buildSnapshot(conversationId, {
       translate: true,
       maxSteps: options.maxSteps,
+      minStepIndex: options.minStepIndex,
+      latestTurnOnly: options.latestTurnOnly,
+      summaryOnly: options.summaryOnly,
+      transcriptPathOverride: options.transcriptPathOverride,
+      artifactDirectoryPathOverride: options.artifactDirectoryPathOverride,
       bypassCache: true,
     });
   }
 
   private async buildSnapshot(
     conversationId: string,
-    options: { translate: boolean; maxSteps?: number; bypassCache: boolean },
+    options: {
+      translate: boolean;
+      maxSteps?: number;
+      minStepIndex?: number;
+      latestTurnOnly?: boolean;
+      summaryOnly?: boolean;
+      transcriptPathOverride?: string;
+      artifactDirectoryPathOverride?: string;
+      bypassCache: boolean;
+    },
   ): Promise<ThoughtSnapshot> {
     const cid = conversationId.trim();
-    const { transcriptPath, fullTranscriptPath } = this.resolveTranscriptPaths(cid);
+    const { transcriptPath, fullTranscriptPath } = this.resolveTranscriptPaths(cid, {
+      transcriptPath: options.transcriptPathOverride,
+      artifactDirectoryPath: options.artifactDirectoryPathOverride,
+    });
     if (!transcriptPath) {
       return {
         conversationId: cid,
@@ -1045,11 +1122,31 @@ export class ThoughtTranslator {
       }
     }
 
-    const totalThinkingSteps = allPlannerRows.filter((row) => row.thinking.trim().length > 0).length;
+    let scopedRows = allPlannerRows;
+    if (options.latestTurnOnly && scopedRows.length > 0) {
+      const latestTurnId = scopedRows[scopedRows.length - 1].turn.turnId;
+      scopedRows = scopedRows.filter((row) => row.turn.turnId === latestTurnId);
+    }
+    if (typeof options.minStepIndex === "number" && Number.isFinite(options.minStepIndex)) {
+      scopedRows = scopedRows.filter((row) => row.stepIndex >= options.minStepIndex!);
+    }
+    if (scopedRows.length === 0) {
+      return {
+        conversationId: cid,
+        status: "empty",
+        totalSteps: 0,
+        totalTrajectoryItems: 0,
+        entries: [],
+        turns: [],
+        transcriptPath,
+      };
+    }
+
+    const totalThinkingSteps = scopedRows.filter((row) => row.thinking.trim().length > 0).length;
     const maxSteps =
       options.maxSteps && options.maxSteps > 0 ? Math.trunc(options.maxSteps) : DEFAULT_MAX_STEPS;
     const retainedRows =
-      allPlannerRows.length > maxSteps ? allPlannerRows.slice(-maxSteps) : allPlannerRows;
+      scopedRows.length > maxSteps ? scopedRows.slice(-maxSteps) : scopedRows;
 
     const entries: ThoughtEntry[] = [];
     const turns: ThoughtTurn[] = [];
@@ -1293,13 +1390,39 @@ export class ThoughtTranslator {
       return false;
     };
 
-    const flatSections: Array<{ section: ThoughtSection; headingNeeded: boolean; bodyNeeded: boolean }> = [];
+    const flatSections: Array<{
+      section: ThoughtSection;
+      headingNeeded: boolean;
+      bodyNeeded: boolean;
+      summarySnippetNeeded: boolean;
+    }> = [];
     for (const section of allSections) {
       const headingNeeded = Boolean(section.originalHeading) && needsTranslation(section.originalHeading);
-      const bodyNeeded = Boolean(section.originalBody) && needsTranslation(section.originalBody);
+      const rawBodyNeeded = Boolean(section.originalBody) && needsTranslation(section.originalBody);
+      let bodyNeeded = rawBodyNeeded;
+      let summarySnippetNeeded = false;
+
       if (!headingNeeded) section.translatedHeading = section.originalHeading;
-      if (!bodyNeeded) section.translatedBody = section.originalBody;
-      flatSections.push({ section, headingNeeded, bodyNeeded });
+      if (options.summaryOnly) {
+        bodyNeeded = false;
+        if (!section.originalHeading && section.originalBody) {
+          const snippet = extractSummarySnippet(section.originalBody);
+          if (snippet) {
+            if (needsTranslation(snippet)) {
+              summarySnippetNeeded = true;
+              enqueueHigh(snippet, (translated) => {
+                section.translatedBody = translated.trim();
+              });
+            } else {
+              section.translatedBody = snippet;
+            }
+          }
+        }
+      } else if (!bodyNeeded) {
+        section.translatedBody = section.originalBody;
+      }
+
+      flatSections.push({ section, headingNeeded, bodyNeeded, summarySnippetNeeded });
       if (headingNeeded) {
         enqueueHigh(section.originalHeading, (translated) => {
           section.translatedHeading = translated.trim();
@@ -1385,7 +1508,7 @@ export class ThoughtTranslator {
 
     // Stage B: translate markdown thinking bodies with normal priority.
     for (const item of flatSections) {
-      const { section, bodyNeeded, headingNeeded } = item;
+      const { section, bodyNeeded, headingNeeded, summarySnippetNeeded } = item;
       let bodyFailure: string | undefined;
       if (bodyNeeded) {
         try {
@@ -1438,15 +1561,21 @@ export class ThoughtTranslator {
         }
       }
 
-      const failure = bodyFailure || (headingNeeded && !section.translatedHeading ? highFailure : undefined);
+      const needsSummaryBody = bodyNeeded || summarySnippetNeeded;
+      const failure =
+        bodyFailure ||
+        ((headingNeeded && !section.translatedHeading) ||
+        (summarySnippetNeeded && !section.translatedBody)
+          ? highFailure
+          : undefined);
       if (failure) {
         section.state = "error";
         section.error = failure;
-      } else if (!headingNeeded && !bodyNeeded) {
+      } else if (!headingNeeded && !needsSummaryBody) {
         section.state = "original";
       } else {
         const headingDone = !headingNeeded || Boolean(section.translatedHeading);
-        const bodyDone = !bodyNeeded || Boolean(section.translatedBody);
+        const bodyDone = !needsSummaryBody || Boolean(section.translatedBody);
         if (headingDone && bodyDone) {
           section.state = "translated";
         } else {

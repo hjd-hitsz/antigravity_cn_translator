@@ -23,10 +23,11 @@ Offline English → Chinese translator for Antigravity conversation titles and f
    - `action: "set_auto"` toggles automatic translation of new English titles after each turn.
    - `ConversationService` credentials are automatically discovered from Antigravity's local daemon files (`~/.gemini/<appDataDir>/daemon/hub_*.json` or `ls_*.json`) and persisted to `ls-runtime.json`. In standalone environments without daemon discovery files, run `node <plugin-root>/scripts/hook-bridge.mjs --sync-runtime` inside an Antigravity terminal to sync credentials.
 
-3. **Inspect trajectory translations** (`thoughts` tool)
+3. **Inspect trajectory translations & inline mode** (`thoughts` tool)
    - `action: "get"` returns pure-Chinese translated thinking steps, phase focus headings, and tool summaries for the active or given `conversationId`.
    - `action: "retranslate"` bypasses the disk cache and translates again.
    - `action: "clear_cache"` clears the translation cache.
+   - `action: "get_inline_settings"` / `action: "set_inline_settings"` inspects or updates hook-based inline chat translation (`enabled`, `mode: "summary" | "full"`, `includeTools`), which injects `systemMessage.metadata.user_markdown` on `PostInvocation` with zero model tokens.
 
 4. **Engine and updates**
    - `engine` (`status | prepare | restart | test_translate`) manages the local ONNX translation worker.

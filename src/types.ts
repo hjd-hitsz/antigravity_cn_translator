@@ -77,6 +77,21 @@ export interface TitleStoreData {
   records: Record<string, TitleRecord>;
 }
 
+export type InlineTranslationMode = "summary" | "full";
+
+export interface InlineTranslationSettings {
+  enabled: boolean;
+  mode: InlineTranslationMode;
+  includeTools: boolean;
+}
+
+export interface InlineServiceInfo {
+  url: string;
+  token: string;
+  pid: number;
+  updatedAt: string;
+}
+
 export interface ThoughtSection {
   originalHeading: string;
   translatedHeading: string;

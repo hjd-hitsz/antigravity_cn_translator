@@ -33,6 +33,18 @@ export function getLsRuntimePath(): string {
   return path.join(getBridgeDir(), "ls-runtime.json");
 }
 
+export function getInlineSettingsPath(dataDir?: string): string {
+  return path.join(dataDir || getDataDir(), "inline-settings.json");
+}
+
+export function getInlineServicePath(bridgeDir?: string): string {
+  return path.join(bridgeDir || getBridgeDir(), "inline-service.json");
+}
+
+export function getInlineStateDir(bridgeDir?: string): string {
+  return path.join(bridgeDir || getBridgeDir(), "inline-state");
+}
+
 export function writeAtomicJson(target: string, data: unknown, mode?: number): void {
   fs.mkdirSync(path.dirname(target), { recursive: true });
   const tmp = `${target}.${process.pid}.${Math.random().toString(16).slice(2)}.tmp`;

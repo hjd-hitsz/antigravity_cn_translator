@@ -1,5 +1,7 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
 import type {
+  InlineTranslationMode,
+  InlineTranslationSettings,
   ThoughtSection,
   ThoughtSnapshot,
   ThoughtTurn,
@@ -104,6 +106,9 @@ interface DashboardState {
   engine: EngineStatusView;
   cacheEntries: number;
   titleSettings: { autoTranslateTitles: boolean };
+  inlineSettings: InlineTranslationSettings;
+  inlineBridgeActive: boolean;
+  inlineBusy: boolean;
   thoughtSnapshot?: ThoughtSnapshot;
   expandedTurns: Record<string, boolean>;
   expandedPrompts: Record<string, boolean>;
@@ -143,6 +148,9 @@ const state: DashboardState = {
   engine: { ready: false },
   cacheEntries: 0,
   titleSettings: { autoTranslateTitles: true },
+  inlineSettings: { enabled: false, mode: "summary", includeTools: true },
+  inlineBridgeActive: true,
+  inlineBusy: false,
   expandedTurns: {},
   expandedPrompts: {},
   collapsedFocus: {},
@@ -240,6 +248,18 @@ function applyPanelPayload(payload: Record<string, unknown>): void {
     if (typeof ts.autoTranslateTitles === "boolean") {
       state.titleSettings = { autoTranslateTitles: ts.autoTranslateTitles };
     }
+  }
+  if (payload.inlineSettings && typeof payload.inlineSettings === "object") {
+    const is = payload.inlineSettings as Partial<InlineTranslationSettings>;
+    state.inlineSettings = {
+      enabled: typeof is.enabled === "boolean" ? is.enabled : state.inlineSettings.enabled,
+      mode: is.mode === "full" || is.mode === "summary" ? is.mode : state.inlineSettings.mode,
+      includeTools:
+        typeof is.includeTools === "boolean" ? is.includeTools : state.inlineSettings.includeTools,
+    };
+  }
+  if (typeof payload.inlineBridgeActive === "boolean") {
+    state.inlineBridgeActive = payload.inlineBridgeActive;
   }
   if (Array.isArray(payload.bridgeConversations)) {
     state.bridgeConversations = payload.bridgeConversations as BridgeConversation[];
@@ -618,6 +638,63 @@ async function setAutoTranslate(enabled: boolean): Promise<void> {
     showToast("ok", enabled ? "已开启新对话自动中文标题" : "已关闭新对话自动中文标题");
   } catch (error) {
     state.titleSettings = { autoTranslateTitles: !enabled };
+    showToast("err", error instanceof Error ? error.message : String(error));
+  }
+}
+
+async function refreshInlineSettings(): Promise<void> {
+  try {
+    const res = await callTool<InlineTranslationSettings & { bridgeActive?: boolean }>("thoughts", {
+      action: "get_inline_settings",
+    });
+    if (typeof res.enabled === "boolean") {
+      state.inlineSettings = {
+        enabled: res.enabled,
+        mode: res.mode === "full" || res.mode === "summary" ? res.mode : state.inlineSettings.mode,
+        includeTools:
+          typeof res.includeTools === "boolean" ? res.includeTools : state.inlineSettings.includeTools,
+      };
+    }
+    if (typeof res.bridgeActive === "boolean") {
+      state.inlineBridgeActive = res.bridgeActive;
+    }
+    render();
+  } catch {
+    // non-fatal
+  }
+}
+
+async function updateInlineSettings(
+  patch: Partial<InlineTranslationSettings>,
+  toastMessage: string,
+): Promise<void> {
+  if (state.inlineBusy) return;
+  const previous = { ...state.inlineSettings };
+  state.inlineBusy = true;
+  state.inlineSettings = { ...state.inlineSettings, ...patch };
+  render();
+  try {
+    const res = await callTool<InlineTranslationSettings & { bridgeActive?: boolean }>("thoughts", {
+      action: "set_inline_settings",
+      ...patch,
+    });
+    state.inlineSettings = {
+      enabled: typeof res.enabled === "boolean" ? res.enabled : state.inlineSettings.enabled,
+      mode: res.mode === "full" || res.mode === "summary" ? res.mode : state.inlineSettings.mode,
+      includeTools:
+        typeof res.includeTools === "boolean" ? res.includeTools : state.inlineSettings.includeTools,
+    };
+    if (typeof res.bridgeActive === "boolean") {
+      state.inlineBridgeActive = res.bridgeActive;
+    }
+    state.inlineBusy = false;
+    showToast("ok", toastMessage);
+    if (patch.enabled === true) {
+      void refreshEngine();
+    }
+  } catch (error) {
+    state.inlineSettings = previous;
+    state.inlineBusy = false;
     showToast("err", error instanceof Error ? error.message : String(error));
   }
 }
@@ -1219,6 +1296,41 @@ function renderTitlesTab(): string {
 }
 
 function renderSettingsTab(): string {
+  const inlineCfg = state.inlineSettings;
+  const inlineCard = `
+    <div class="card">
+      <div class="switch-row">
+        <div>
+          <div class="section-title">对话流内联实时翻译</div>
+          <div class="section-desc" style="margin:2px 0 0">每轮工具调用完成后通过 Hook 自动在对话流中插入中文思维链摘要与步骤译文（模型不可见、零 Token 消耗）。</div>
+        </div>
+        <label class="switch" aria-label="对话流内联实时翻译">
+          <input type="checkbox" id="inline-translate-toggle" ${inlineCfg.enabled ? "checked" : ""} ${state.inlineBusy ? "disabled" : ""} />
+          <span class="switch-track"></span>
+          <span class="switch-thumb"></span>
+        </label>
+      </div>
+      <div class="inline-settings-options ${inlineCfg.enabled ? "" : "dimmed"}">
+        <div class="inline-option-row">
+          <span class="inline-option-label">思维链展示</span>
+          <div class="seg-group" role="group" aria-label="内联思维链展示方式">
+            <button type="button" class="seg-btn ${inlineCfg.mode === "summary" ? "active" : ""}" data-inline-mode="summary" ${state.inlineBusy ? "disabled" : ""}>摘要（推荐）</button>
+            <button type="button" class="seg-btn ${inlineCfg.mode === "full" ? "active" : ""}" data-inline-mode="full" ${state.inlineBusy ? "disabled" : ""}>完整正文</button>
+          </div>
+        </div>
+        <div class="inline-option-row">
+          <span class="inline-option-label">包含工具步骤翻译</span>
+          <label class="switch switch-sm" aria-label="包含工具步骤翻译">
+            <input type="checkbox" id="inline-include-tools-toggle" ${inlineCfg.includeTools ? "checked" : ""} ${state.inlineBusy ? "disabled" : ""} />
+            <span class="switch-track"></span>
+            <span class="switch-thumb"></span>
+          </label>
+        </div>
+      </div>
+      ${inlineCfg.enabled && !state.inlineBridgeActive ? `<div class="banner warn" style="margin-top:8px">本地内联桥接服务尚未就绪，请重启插件 MCP 服务后生效。</div>` : ""}
+    </div>
+  `;
+
   const e = state.engine;
   const engineCard = `
     <div class="card">
@@ -1292,7 +1404,7 @@ function renderSettingsTab(): string {
     </div>
   `;
 
-  return `${engineCard}${testCard}${updateCard}`;
+  return `${inlineCard}${engineCard}${testCard}${updateCard}`;
 }
 
 function renderUpdateModal(): string {
@@ -1467,6 +1579,7 @@ function bindEvents(): void {
       }
       if (tab === "titles") void refreshTitles();
       if (tab === "settings") {
+        void refreshInlineSettings();
         void refreshEngine();
         if (!state.updateInfo || state.updateInfo.error || isUpdateInfoStale(state.updateInfo)) {
           void checkUpdate(false, true);
@@ -1571,6 +1684,32 @@ function bindEvents(): void {
   $<HTMLButtonElement>("#title-edit-cancel")?.addEventListener("click", () => {
     state.editingTitleCid = undefined;
     render();
+  });
+
+  $<HTMLInputElement>("#inline-translate-toggle")?.addEventListener("change", (event) => {
+    const checked = (event.target as HTMLInputElement).checked;
+    void updateInlineSettings(
+      { enabled: checked },
+      checked ? "已开启对话流内联实时翻译" : "已关闭对话流内联实时翻译",
+    );
+  });
+  $<HTMLInputElement>("#inline-include-tools-toggle")?.addEventListener("change", (event) => {
+    const checked = (event.target as HTMLInputElement).checked;
+    void updateInlineSettings(
+      { includeTools: checked },
+      checked ? "内联翻译已包含工具步骤" : "内联翻译已隐藏工具步骤",
+    );
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-inline-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const mode = btn.dataset.inlineMode as InlineTranslationMode | undefined;
+      if (mode !== "summary" && mode !== "full") return;
+      if (state.inlineSettings.mode === mode) return;
+      void updateInlineSettings(
+        { mode },
+        mode === "full" ? "内联思维链已切换为完整正文" : "内联思维链已切换为摘要模式",
+      );
+    });
   });
 
   $<HTMLButtonElement>("#prepare-engine-btn")?.addEventListener("click", () => void prepareEngine());
@@ -1737,7 +1876,13 @@ void (async () => {
     return;
   }
 
-  await Promise.allSettled([refreshEngine(), refreshTitles(true), checkUpdate(false, true), refreshThoughts()]);
+  await Promise.allSettled([
+    refreshEngine(),
+    refreshInlineSettings(),
+    refreshTitles(true),
+    checkUpdate(false, true),
+    refreshThoughts(),
+  ]);
   render({
     autoScrollThoughts:
       state.tab === "thoughts" && thoughtsScroll.pinnedToBottom && hasRenderedThoughtsContent(),

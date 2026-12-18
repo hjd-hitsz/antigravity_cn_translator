@@ -7,6 +7,7 @@ import { z } from "zod";
 import { getActiveConversationId, listBridgeContexts } from "./bridge.js";
 import { engineClient } from "./engine/client.js";
 import { getTargetPlatform } from "./engine/weights.js";
+import { InlineBridgeServer, InlineTranslator } from "./inline-translator.js";
 import { ThoughtTranslator } from "./thought-translator.js";
 import { TitleTranslator } from "./title-translator.js";
 import type { ThoughtSnapshot, UpdateCheckResult } from "./types.js";
@@ -22,6 +23,8 @@ const uiDir = path.resolve(import.meta.dirname, "ui");
 const engine = engineClient;
 const titles = new TitleTranslator({ engine });
 const thoughts = new ThoughtTranslator({ engine });
+const inlineTranslator = new InlineTranslator({ thoughts });
+const inlineBridge = new InlineBridgeServer({ translator: inlineTranslator });
 
 const server = new McpServer(
   {
@@ -32,7 +35,7 @@ const server = new McpServer(
     instructions: [
       "CN Translator provides offline English→Chinese translation for Antigravity conversation titles and full execution/reasoning trajectories (PLANNER_RESPONSE.thinking, update_focus, and tool call summaries).",
       "- Call `panel` to open or refresh the right-hand Side Panel (aux_pane) or full-page dashboard (`轨迹`, `标题`, `设置`).",
-      "- Use `thoughts` to fetch translated trajectory steps for the active or specified conversation (`get`), bypass cache (`retranslate`), or clear the cache (`clear_cache`).",
+      "- Use `thoughts` to fetch translated trajectory steps (`get`), bypass cache (`retranslate`), clear cache (`clear_cache`), or configure hook-based inline chat translation (`get_inline_settings`, `set_inline_settings`).",
       "- Use `titles` to list conversations with translation status, preview (`dryRun: true`) or batch-translate English titles, translate/restore a single title, set a custom title, toggle per-conversation lock, or toggle automatic translation for new conversations.",
       "- Use `engine` (`status | prepare | restart | test_translate`) to manage the local ONNX translation worker.",
       "- Use `update` (`check | install`) to check GitHub Releases and perform SHA-256 verified self-upgrade.",
@@ -120,6 +123,8 @@ server.registerTool(
       conversationId: activeCid,
       engine: status,
       titleSettings: titles.getSettings(),
+      inlineSettings: inlineTranslator.getSettings(),
+      inlineBridgeActive: Boolean(inlineBridge.getInfo()),
       bridgeConversations,
       thoughtCacheEntries: thoughts.getCacheCount(),
       serverTime: new Date().toISOString(),
@@ -137,15 +142,53 @@ server.registerTool(
   {
     title: "Translate Conversation Trajectory",
     description:
-      "Fetch pure-Chinese translations of the active or specified conversation's full trajectory (PLANNER_RESPONSE.thinking, update_focus, and tool call summaries), bypass the cache to retranslate, or clear the translation cache.",
+      "Fetch pure-Chinese translations of the active or specified conversation's full trajectory (PLANNER_RESPONSE.thinking, update_focus, and tool call summaries), bypass the cache to retranslate, clear the cache, or configure hook-based inline chat translation.",
     inputSchema: {
-      action: z.enum(["get", "retranslate", "clear_cache"]),
+      action: z.enum(["get", "retranslate", "clear_cache", "get_inline_settings", "set_inline_settings"]),
       conversationId: z.string().optional().describe("Conversation UUID (defaults to active conversation)"),
       translate: z.boolean().optional().describe("Whether to translate missing texts (default true)"),
       maxSteps: z.number().int().min(1).max(500).optional().describe("Maximum recent planner steps to return"),
+      enabled: z.boolean().optional().describe("Enable/disable hook-based inline chat translation"),
+      mode: z.enum(["summary", "full"]).optional().describe("Inline thinking display mode: summary or full"),
+      includeTools: z.boolean().optional().describe("Include translated tool call steps in inline chat output"),
     },
   },
-  async ({ action, conversationId, translate, maxSteps }) => {
+  async ({ action, conversationId, translate, maxSteps, enabled, mode, includeTools }) => {
+    if (action === "get_inline_settings") {
+      const settings = inlineTranslator.getSettings();
+      const structured = { ...settings, bridgeActive: Boolean(inlineBridge.getInfo()) };
+      const modeLabel = settings.mode === "full" ? "完整模式" : "摘要模式";
+      return {
+        content: [
+          {
+            type: "text",
+            text: `对话流内联翻译当前${settings.enabled ? "已开启" : "已关闭"}（${modeLabel}，${settings.includeTools ? "包含" : "不含"}工具步骤）。`,
+          },
+        ],
+        structuredContent: structured as Record<string, unknown>,
+      };
+    }
+    if (action === "set_inline_settings") {
+      const updated = inlineTranslator.updateSettings({
+        ...(typeof enabled === "boolean" ? { enabled } : {}),
+        ...(mode !== undefined ? { mode } : {}),
+        ...(typeof includeTools === "boolean" ? { includeTools } : {}),
+      });
+      if (updated.enabled) {
+        void engine.prepare().catch(() => undefined);
+      }
+      const structured = { ...updated, bridgeActive: Boolean(inlineBridge.getInfo()) };
+      const modeLabel = updated.mode === "full" ? "完整模式" : "摘要模式";
+      return {
+        content: [
+          {
+            type: "text",
+            text: `对话流内联翻译已${updated.enabled ? "开启" : "关闭"}（${modeLabel}，${updated.includeTools ? "包含" : "不含"}工具步骤）。`,
+          },
+        ],
+        structuredContent: structured as Record<string, unknown>,
+      };
+    }
     if (action === "clear_cache") {
       const cleared = thoughts.clearCache();
       return {
@@ -444,12 +487,25 @@ server.registerTool(
 );
 
 titles.startWatcher();
+try {
+  await inlineBridge.start();
+} catch {
+  // Best-effort local bridge startup; MCP server remains usable even if bind fails.
+}
+if (inlineTranslator.getSettings().enabled) {
+  void engine.prepare().catch(() => undefined);
+}
 
 let shuttingDown = false;
 async function shutdown(): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
   titles.dispose();
+  try {
+    await inlineBridge.close();
+  } catch {
+    // ignore
+  }
   try {
     await engine.close();
   } catch {
