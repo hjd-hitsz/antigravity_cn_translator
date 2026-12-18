@@ -11,6 +11,15 @@ import type {
 } from "../src/types.js";
 import { formatConversationOption } from "./conversation-label.js";
 import { renderMarkdown } from "./markdown.js";
+import {
+  createThoughtsScrollState,
+  onJumpToBottom,
+  onThoughtsContentUpdated,
+  onUserScroll,
+  shouldShowScrollBottomButton,
+  syncScrollStateAfterLayout,
+  type ScrollMetrics,
+} from "./scroll-follow.js";
 
 declare const __CN_TRANSLATOR_VERSION__: string;
 
@@ -245,6 +254,123 @@ function applyPanelPayload(payload: Record<string, unknown>): void {
 
 let pollingThoughts = false;
 let lastThoughtsSignature = "";
+let thoughtsScroll = createThoughtsScrollState();
+let suppressScrollTracking = false;
+let pendingAutoScrollRaf: number | undefined;
+let releaseSuppressRaf1: number | undefined;
+let releaseSuppressRaf2: number | undefined;
+let layoutSyncRaf: number | undefined;
+
+function getScrollContainer(): HTMLElement {
+  return (document.scrollingElement as HTMLElement | null) || document.documentElement;
+}
+
+function readScrollMetrics(): ScrollMetrics {
+  const el = getScrollContainer();
+  return {
+    scrollTop: el.scrollTop,
+    clientHeight: el.clientHeight || window.innerHeight,
+    scrollHeight: el.scrollHeight,
+  };
+}
+
+function hasRenderedThoughtsContent(): boolean {
+  return Boolean(state.conversationId && resolveTurns(state.thoughtSnapshot).length > 0);
+}
+
+function cancelPendingAutoScroll(): void {
+  if (pendingAutoScrollRaf !== undefined) {
+    window.cancelAnimationFrame(pendingAutoScrollRaf);
+    pendingAutoScrollRaf = undefined;
+  }
+}
+
+function cancelLayoutSync(): void {
+  if (layoutSyncRaf !== undefined) {
+    window.cancelAnimationFrame(layoutSyncRaf);
+    layoutSyncRaf = undefined;
+  }
+}
+
+function clearProgrammaticScrollSuppression(): void {
+  suppressScrollTracking = false;
+  if (releaseSuppressRaf1 !== undefined) {
+    window.cancelAnimationFrame(releaseSuppressRaf1);
+    releaseSuppressRaf1 = undefined;
+  }
+  if (releaseSuppressRaf2 !== undefined) {
+    window.cancelAnimationFrame(releaseSuppressRaf2);
+    releaseSuppressRaf2 = undefined;
+  }
+}
+
+function beginProgrammaticScroll(): void {
+  suppressScrollTracking = true;
+  if (releaseSuppressRaf1 !== undefined) {
+    window.cancelAnimationFrame(releaseSuppressRaf1);
+    releaseSuppressRaf1 = undefined;
+  }
+  if (releaseSuppressRaf2 !== undefined) {
+    window.cancelAnimationFrame(releaseSuppressRaf2);
+    releaseSuppressRaf2 = undefined;
+  }
+}
+
+function scheduleReleaseProgrammaticScroll(): void {
+  if (releaseSuppressRaf1 !== undefined) window.cancelAnimationFrame(releaseSuppressRaf1);
+  if (releaseSuppressRaf2 !== undefined) window.cancelAnimationFrame(releaseSuppressRaf2);
+  releaseSuppressRaf1 = window.requestAnimationFrame(() => {
+    releaseSuppressRaf1 = undefined;
+    releaseSuppressRaf2 = window.requestAnimationFrame(() => {
+      releaseSuppressRaf2 = undefined;
+      suppressScrollTracking = false;
+    });
+  });
+}
+
+function syncScrollBottomButton(metrics = readScrollMetrics()): void {
+  const btn = $<HTMLButtonElement>("#scroll-bottom-btn");
+  if (!btn) return;
+  const show = shouldShowScrollBottomButton(thoughtsScroll, metrics, {
+    isThoughtsTabActive: state.tab === "thoughts",
+    hasContent: hasRenderedThoughtsContent(),
+    modalOpen: state.updateDrawerOpen || state.installingUpdate,
+  });
+  btn.hidden = !show;
+  btn.classList.toggle("has-unread", thoughtsScroll.hasUnreadBelow);
+  btn.textContent = thoughtsScroll.hasUnreadBelow ? "↓ 有新内容" : "↓ 回到底部";
+}
+
+function scrollToBottomNow(): void {
+  cancelPendingAutoScroll();
+  beginProgrammaticScroll();
+  const el = getScrollContainer();
+  el.scrollTop = el.scrollHeight;
+  thoughtsScroll = { ...thoughtsScroll, savedScrollTop: el.scrollTop };
+  pendingAutoScrollRaf = window.requestAnimationFrame(() => {
+    pendingAutoScrollRaf = undefined;
+    if (state.tab !== "thoughts" || state.updateDrawerOpen || state.installingUpdate) return;
+    if (!thoughtsScroll.pinnedToBottom) return;
+    beginProgrammaticScroll();
+    const target = getScrollContainer();
+    target.scrollTop = target.scrollHeight;
+    thoughtsScroll = { ...thoughtsScroll, savedScrollTop: target.scrollTop };
+    syncScrollBottomButton(readScrollMetrics());
+    scheduleReleaseProgrammaticScroll();
+  });
+  scheduleReleaseProgrammaticScroll();
+}
+
+function scheduleLayoutSync(): void {
+  cancelLayoutSync();
+  layoutSyncRaf = window.requestAnimationFrame(() => {
+    layoutSyncRaf = undefined;
+    if (state.tab !== "thoughts" || state.updateDrawerOpen || state.installingUpdate) return;
+    const metrics = readScrollMetrics();
+    thoughtsScroll = syncScrollStateAfterLayout(thoughtsScroll, metrics);
+    syncScrollBottomButton(metrics);
+  });
+}
 
 async function refreshEngine(showError = false): Promise<void> {
   try {
@@ -267,6 +393,7 @@ async function refreshThoughts(silent = false): Promise<void> {
     state.thoughtsLoading = true;
     render();
   }
+  let shouldAutoScroll = false;
   try {
     const snapshot = await callTool<ThoughtSnapshot>("thoughts", {
       action: "get",
@@ -277,12 +404,19 @@ async function refreshThoughts(silent = false): Promise<void> {
     const signature = JSON.stringify(snapshot);
     state.thoughtsError = snapshot.status === "error" ? snapshot.error : undefined;
     if (signature !== lastThoughtsSignature) {
+      const hadPreviousSnapshot = Boolean(state.thoughtSnapshot);
       lastThoughtsSignature = signature;
       syncLatestTurnExpansion(snapshot);
       state.thoughtSnapshot = snapshot;
-      render();
-    } else if (!silent) {
-      render();
+      const update = onThoughtsContentUpdated(thoughtsScroll, {
+        hadPreviousSnapshot,
+        isThoughtsTabVisible: state.tab === "thoughts" && !state.updateDrawerOpen && !state.installingUpdate,
+      });
+      thoughtsScroll = update.next;
+      shouldAutoScroll = update.shouldScrollToBottom;
+      if (silent) {
+        render({ autoScrollThoughts: shouldAutoScroll });
+      }
     }
   } catch (error) {
     state.thoughtsError = error instanceof Error ? error.message : String(error);
@@ -291,7 +425,7 @@ async function refreshThoughts(silent = false): Promise<void> {
     pollingThoughts = false;
     if (!silent) {
       state.thoughtsLoading = false;
-      render();
+      render({ autoScrollThoughts: shouldAutoScroll });
     }
   }
 }
@@ -300,22 +434,30 @@ async function retranslateThoughts(): Promise<void> {
   if (!state.conversationId || state.thoughtsRetranslating) return;
   state.thoughtsRetranslating = true;
   render();
+  let shouldAutoScroll = false;
   try {
     const snapshot = await callTool<ThoughtSnapshot>("thoughts", {
       action: "retranslate",
       conversationId: state.conversationId,
       maxSteps: 200,
     });
+    const hadPreviousSnapshot = Boolean(state.thoughtSnapshot);
     lastThoughtsSignature = JSON.stringify(snapshot);
     syncLatestTurnExpansion(snapshot);
     state.thoughtSnapshot = snapshot;
+    const update = onThoughtsContentUpdated(thoughtsScroll, {
+      hadPreviousSnapshot,
+      isThoughtsTabVisible: state.tab === "thoughts" && !state.updateDrawerOpen && !state.installingUpdate,
+    });
+    thoughtsScroll = update.next;
+    shouldAutoScroll = update.shouldScrollToBottom;
     state.thoughtsError = snapshot.status === "error" ? snapshot.error : undefined;
     showToast("ok", "已重新翻译当前轨迹");
   } catch (error) {
     showToast("err", error instanceof Error ? error.message : String(error));
   } finally {
     state.thoughtsRetranslating = false;
-    render();
+    render({ autoScrollThoughts: shouldAutoScroll });
   }
 }
 
@@ -712,7 +854,7 @@ function renderTopbar(): string {
 
   return `
     <header class="topbar">
-      <div class="brand">
+      <div class="brand" title="CN Translator">
         <span class="brand-logo" aria-hidden="true">译</span>
         <span class="brand-title">CN Translator</span>
         ${engineDot()}
@@ -1219,14 +1361,21 @@ function formatTime(raw: string): string {
         date.toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit" });
 }
 
-function render(): void {
+interface RenderOptions {
+  autoScrollThoughts?: boolean;
+  restoreScrollTop?: number;
+}
+
+function render(options?: RenderOptions): void {
   const root = document.getElementById("app");
   if (!root) return;
+  const prevScrollTop = readScrollMetrics().scrollTop;
   let activeHtml = "";
   if (state.tab === "thoughts") activeHtml = renderThoughtsTab();
   else if (state.tab === "titles") activeHtml = renderTitlesTab();
   else activeHtml = renderSettingsTab();
 
+  beginProgrammaticScroll();
   root.innerHTML = `
     <div class="shell">
       ${renderTopbar()}
@@ -1234,11 +1383,31 @@ function render(): void {
       <main class="main">${activeHtml}</main>
     </div>
     ${renderUpdateModal()}
+    <button type="button" id="scroll-bottom-btn" class="scroll-bottom-btn${thoughtsScroll.hasUnreadBelow ? " has-unread" : ""}" hidden>${thoughtsScroll.hasUnreadBelow ? "↓ 有新内容" : "↓ 回到底部"}</button>
     <div class="toast-host" id="toast-host">
       ${state.toast ? `<div class="toast ${state.toast.kind}">${esc(state.toast.message)}</div>` : ""}
     </div>
   `;
   bindEvents();
+
+  if (options?.autoScrollThoughts && state.tab === "thoughts" && !state.updateDrawerOpen && !state.installingUpdate) {
+    cancelLayoutSync();
+    scrollToBottomNow();
+    syncScrollBottomButton();
+    return;
+  }
+
+  cancelPendingAutoScroll();
+  const targetTop = typeof options?.restoreScrollTop === "number" ? options.restoreScrollTop : prevScrollTop;
+  getScrollContainer().scrollTop = targetTop;
+  syncScrollBottomButton();
+  scheduleReleaseProgrammaticScroll();
+
+  if (state.tab === "thoughts" && !state.updateDrawerOpen && !state.installingUpdate) {
+    scheduleLayoutSync();
+  } else {
+    cancelLayoutSync();
+  }
 }
 
 function $<T extends HTMLElement = HTMLElement>(selector: string): T | null {
@@ -1257,10 +1426,18 @@ function bindEvents(): void {
       state.collapsedFocus = {};
       state.lastKnownLatestTurnId = undefined;
       lastThoughtsSignature = "";
+      thoughtsScroll = createThoughtsScrollState();
       render();
       void refreshThoughts();
     });
   }
+
+  $<HTMLButtonElement>("#scroll-bottom-btn")?.addEventListener("click", () => {
+    cancelPendingAutoScroll();
+    thoughtsScroll = onJumpToBottom(thoughtsScroll);
+    scrollToBottomNow();
+    syncScrollBottomButton();
+  });
 
   $<HTMLButtonElement>("#update-pill")?.addEventListener("click", () => {
     state.updateDrawerOpen = true;
@@ -1274,8 +1451,20 @@ function bindEvents(): void {
     btn.addEventListener("click", () => {
       const tab = btn.dataset.tab;
       if (!isTab(tab)) return;
+      const prevTab = state.tab;
+      if (prevTab === "thoughts") {
+        thoughtsScroll = { ...thoughtsScroll, savedScrollTop: readScrollMetrics().scrollTop };
+      }
       state.tab = tab;
-      render();
+      if (tab === "thoughts") {
+        render(
+          thoughtsScroll.pinnedToBottom
+            ? { autoScrollThoughts: true }
+            : { restoreScrollTop: thoughtsScroll.savedScrollTop },
+        );
+      } else {
+        render({ restoreScrollTop: prevTab === tab ? undefined : 0 });
+      }
       if (tab === "titles") void refreshTitles();
       if (tab === "settings") {
         void refreshEngine();
@@ -1414,7 +1603,11 @@ function bindEvents(): void {
   const closeModal = () => {
     if (state.installingUpdate) return;
     state.updateDrawerOpen = false;
-    render();
+    render(
+      state.tab === "thoughts" && thoughtsScroll.pinnedToBottom
+        ? { autoScrollThoughts: true }
+        : undefined,
+    );
   };
   $<HTMLButtonElement>("#update-modal-close")?.addEventListener("click", closeModal);
   $<HTMLButtonElement>("#update-modal-close-2")?.addEventListener("click", closeModal);
@@ -1436,8 +1629,33 @@ app.onhostcontextchanged = applyHostTheme;
 app.ontoolresult = (result) => {
   const structured = result.structuredContent;
   if (structured && typeof structured === "object") {
+    const prevCid = state.conversationId;
+    const prevTab = state.tab;
+    if (prevTab === "thoughts") {
+      thoughtsScroll = { ...thoughtsScroll, savedScrollTop: readScrollMetrics().scrollTop };
+    }
     applyPanelPayload(structured as Record<string, unknown>);
-    render();
+    if (state.conversationId && state.conversationId !== prevCid) {
+      state.thoughtSnapshot = undefined;
+      state.thoughtsError = undefined;
+      state.expandedTurns = {};
+      state.expandedPrompts = {};
+      state.collapsedFocus = {};
+      state.lastKnownLatestTurnId = undefined;
+      lastThoughtsSignature = "";
+      thoughtsScroll = createThoughtsScrollState();
+      render();
+      void refreshThoughts(true);
+    } else {
+      render({
+        autoScrollThoughts:
+          state.tab === "thoughts" && prevTab !== "thoughts" && thoughtsScroll.pinnedToBottom,
+        restoreScrollTop:
+          state.tab === "thoughts" && prevTab !== "thoughts" && !thoughtsScroll.pinnedToBottom
+            ? thoughtsScroll.savedScrollTop
+            : undefined,
+      });
+    }
     if (
       state.conversationId &&
       !state.titles.some((t) => t.id === state.conversationId && t.currentTitle.trim())
@@ -1448,10 +1666,56 @@ app.ontoolresult = (result) => {
 };
 
 void (async () => {
+  const onUserScrollIntent = () => {
+    cancelPendingAutoScroll();
+    clearProgrammaticScrollSuppression();
+  };
+  window.addEventListener("wheel", onUserScrollIntent, { passive: true });
+  window.addEventListener("touchstart", onUserScrollIntent, { passive: true });
+  window.addEventListener("pointerdown", onUserScrollIntent, { passive: true });
+  window.addEventListener(
+    "keydown",
+    (event) => {
+      if (event.key === "ArrowUp" || event.key === "PageUp" || event.key === "Home") {
+        onUserScrollIntent();
+      }
+    },
+    { passive: true },
+  );
+  window.addEventListener(
+    "scroll",
+    () => {
+      if (suppressScrollTracking) return;
+      if (state.tab !== "thoughts" || state.updateDrawerOpen || state.installingUpdate) return;
+      const metrics = readScrollMetrics();
+      thoughtsScroll = onUserScroll(thoughtsScroll, metrics);
+      syncScrollBottomButton(metrics);
+    },
+    { passive: true },
+  );
+  window.addEventListener(
+    "resize",
+    () => {
+      if (state.tab !== "thoughts" || state.updateDrawerOpen || state.installingUpdate) return;
+      if (thoughtsScroll.pinnedToBottom) {
+        scrollToBottomNow();
+      } else {
+        const metrics = readScrollMetrics();
+        thoughtsScroll = syncScrollStateAfterLayout(thoughtsScroll, metrics);
+        syncScrollBottomButton(metrics);
+      }
+    },
+    { passive: true },
+  );
+
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape" && state.updateDrawerOpen && !state.installingUpdate) {
       state.updateDrawerOpen = false;
-      render();
+      render(
+        state.tab === "thoughts" && thoughtsScroll.pinnedToBottom
+          ? { autoScrollThoughts: true }
+          : undefined,
+      );
     }
   });
   document.addEventListener("visibilitychange", () => {
@@ -1474,7 +1738,10 @@ void (async () => {
   }
 
   await Promise.allSettled([refreshEngine(), refreshTitles(true), checkUpdate(false, true), refreshThoughts()]);
-  render();
+  render({
+    autoScrollThoughts:
+      state.tab === "thoughts" && thoughtsScroll.pinnedToBottom && hasRenderedThoughtsContent(),
+  });
 
   window.setInterval(() => {
     if (state.tab === "thoughts" && document.visibilityState === "visible") {

@@ -822,6 +822,7 @@ button {
 	font-family: var(--mono);
 	font-size: 12px;
 	color: var(--fg);
+	overflow-wrap: anywhere;
 }
 
 .traj-line {
@@ -905,6 +906,10 @@ button {
 	border: 1px solid var(--border);
 	font-family: var(--mono);
 	font-size: 12px;
+}
+
+.md-prose :not(pre) > code {
+	overflow-wrap: anywhere;
 }
 
 .md-prose .md-pre {
@@ -1122,6 +1127,42 @@ button {
 	color: var(--warn);
 }
 
+/* Scroll-to-bottom floating button */
+.scroll-bottom-btn {
+	position: fixed;
+	right: 12px;
+	bottom: 14px;
+	z-index: 40;
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	min-height: 28px;
+	padding: 0 11px;
+	border-radius: var(--radius-pill);
+	border: 1px solid var(--border-strong);
+	background: var(--surface);
+	color: var(--fg);
+	box-shadow: var(--shadow-md);
+	font-size: 12px;
+	font-weight: 600;
+	white-space: nowrap;
+	transition: background-color 0.14s, border-color 0.14s, color 0.14s, transform 0.14s;
+}
+
+.scroll-bottom-btn:hover {
+	background: var(--surface-elevated);
+}
+
+.scroll-bottom-btn.has-unread {
+	background: var(--accent);
+	border-color: var(--accent-border);
+	color: var(--accent-fg);
+}
+
+.scroll-bottom-btn.has-unread:hover {
+	background: var(--accent-hover);
+}
+
 /* Toast */
 .toast-host {
 	position: fixed;
@@ -1238,5 +1279,95 @@ button {
 	.conversation-select {
 		max-width: 100%;
 		flex: 1 1 80px;
+	}
+}
+
+@media (max-width: 400px) {
+	.topbar {
+		padding: 6px 8px;
+		gap: 6px;
+	}
+	.brand {
+		gap: 5px;
+	}
+	.brand-logo {
+		width: 22px;
+		height: 22px;
+		font-size: 11px;
+	}
+	.brand-title {
+		display: none;
+	}
+	.conversation-select {
+		padding: 0 6px;
+		font-size: 11.5px;
+	}
+	.update-pill {
+		padding: 0 6px;
+		font-size: 11.5px;
+	}
+	.tabs-nav {
+		padding: 0 8px;
+		gap: 6px;
+		top: 38px;
+	}
+	.tabs-group {
+		gap: 10px;
+	}
+	.tab-btn {
+		min-height: 28px;
+		font-size: 12px;
+	}
+	.traj-action-btn {
+		padding: 3px 6px;
+		font-size: 11.5px;
+	}
+	.main {
+		padding: 6px 8px 20px;
+		gap: 8px;
+	}
+	.card {
+		padding: 10px;
+		border-radius: var(--radius-md);
+	}
+	.traj-list {
+		gap: 10px;
+	}
+	.traj-turn + .traj-turn {
+		padding-top: 10px;
+	}
+	.traj-focus-items {
+		padding-left: 4px;
+	}
+	.traj-think-body-wrap {
+		margin-left: 4px;
+		padding-left: 8px;
+	}
+	.traj-tool-row {
+		padding: 2px 4px;
+		gap: 5px;
+		font-size: 12px;
+	}
+	.md-prose {
+		font-size: 12.5px;
+		line-height: 1.55;
+	}
+	.md-prose .md-pre {
+		padding: 7px 8px;
+		font-size: 11.5px;
+	}
+	.kv-grid {
+		grid-template-columns: minmax(72px, 96px) minmax(0, 1fr);
+		gap: 5px 8px;
+	}
+}
+
+@media (max-width: 300px) {
+	.tabs-group {
+		gap: 8px;
+	}
+	.traj-action-btn {
+		padding: 2px 5px;
+		font-size: 11px;
 	}
 }
