@@ -18,7 +18,6 @@ import type {
   InlineTranslationSettings,
   ThoughtSnapshot,
   TrajectoryFocusGroup,
-  TrajectoryThinkingItem,
   TrajectoryToolItem,
 } from "./types.js";
 
@@ -45,7 +44,7 @@ export interface InlineTranslateRequest {
 
 export interface InlineTranslateResponse {
   ok: boolean;
-  skipped?: "disabled" | "missing-cid" | "no-new-steps" | "empty-output";
+  skipped?: "disabled" | "missing-cid" | "no-new-steps" | "final-turn" | "empty-output";
   markdown?: string;
   stepIndices?: number[];
   error?: string;
@@ -113,10 +112,12 @@ export function formatInlineToolItem(item: TrajectoryToolItem): string {
   return label;
 }
 
-function prefixBlockquoteLines(markdown: string): string[] {
-  const normalized = markdown.replace(/\r\n?/g, "\n").trim();
-  if (!normalized) return [];
-  return normalized.split("\n").map((line) => (line.trim() ? `> ${line}` : ">"));
+function splitParagraphs(text: string): string[] {
+  return text
+    .replace(/\r\n?/g, "\n")
+    .split(/\n{2,}/)
+    .map((p) => flattenSingleLine(p).replace(/^[-*•]\s+/, "").trim())
+    .filter(Boolean);
 }
 
 export function formatInlineTrajectoryMarkdown(
@@ -128,8 +129,7 @@ export function formatInlineTrajectoryMarkdown(
 
   const groups: TrajectoryFocusGroup[] = latestTurn.focusGroups ?? [];
   const focusTitles: string[] = [];
-  const thinkingItems: TrajectoryThinkingItem[] = [];
-  const toolItems: TrajectoryToolItem[] = [];
+  const items: string[] = [];
 
   for (const group of groups) {
     const title = (group.translatedTitle || group.originalTitle || "").trim();
@@ -137,64 +137,42 @@ export function formatInlineTrajectoryMarkdown(
       focusTitles.push(title);
     }
     for (const item of group.items) {
-      if (item.kind === "thinking") thinkingItems.push(item);
-      else if (item.kind === "tool") toolItems.push(item);
-    }
-  }
-
-  const lines: string[] = [];
-  const headerTitle = focusTitles.length > 0 ? `> **中文轨迹** · ${flattenSingleLine(focusTitles[focusTitles.length - 1])}` : "> **中文轨迹**";
-
-  const bodyLines: string[] = [];
-
-  if (settings.mode === "summary") {
-    const headingChips: string[] = [];
-    const snippetLines: string[] = [];
-    for (const item of thinkingItems) {
-      for (const sec of item.sections) {
-        const heading = flattenSingleLine(sec.translatedHeading || sec.originalHeading || "");
-        if (heading) {
-          headingChips.push(`**${heading}**`);
-        } else {
-          const body = flattenSingleLine(sec.translatedBody || "");
-          if (body) snippetLines.push(body);
+      if (item.kind === "thinking") {
+        for (const sec of item.sections) {
+          const heading = flattenSingleLine(sec.translatedHeading || sec.originalHeading || "");
+          if (settings.mode === "summary") {
+            if (heading) {
+              items.push(`**${heading}**`);
+            } else {
+              for (const p of splitParagraphs(sec.translatedBody || "")) {
+                items.push(p);
+              }
+            }
+          } else {
+            if (heading) {
+              items.push(`**${heading}**`);
+            }
+            const body = (sec.translatedBody || sec.originalBody || "").trim();
+            for (const p of splitParagraphs(body)) {
+              items.push(p);
+            }
+          }
         }
-      }
-    }
-    if (headingChips.length > 0) {
-      bodyLines.push(`> - 思考：${headingChips.join(" · ")}`);
-    }
-    for (const snippet of snippetLines) {
-      bodyLines.push(`> - 思考：${snippet}`);
-    }
-  } else {
-    for (const item of thinkingItems) {
-      for (const sec of item.sections) {
-        const heading = flattenSingleLine(sec.translatedHeading || sec.originalHeading || "");
-        const body = (sec.translatedBody || sec.originalBody || "").trim();
-        if (heading) {
-          if (bodyLines.length > 0) bodyLines.push(">");
-          bodyLines.push(`> **${heading}**`);
-        }
-        if (body) {
-          if (bodyLines.length > 0 && !heading) bodyLines.push(">");
-          bodyLines.push(...prefixBlockquoteLines(body));
+      } else if (item.kind === "tool" && settings.includeTools) {
+        const formatted = formatInlineToolItem(item);
+        if (formatted) {
+          items.push(formatted);
         }
       }
     }
   }
 
-  if (settings.includeTools && toolItems.length > 0) {
-    const formattedTools = toolItems.map(formatInlineToolItem).filter(Boolean);
-    if (formattedTools.length > 0) {
-      if (settings.mode === "full" && bodyLines.length > 0) bodyLines.push(">");
-      bodyLines.push(`> - 步骤：${formattedTools.join(" · ")}`);
-    }
+  if (items.length === 0) return "";
+  const bulletLines = items.map((text, idx) => `> • ${text}${idx < items.length - 1 ? "  " : ""}`);
+  if (focusTitles.length > 0) {
+    return [`> **${flattenSingleLine(focusTitles[focusTitles.length - 1])}**`, ">", ...bulletLines].join("\n");
   }
-
-  if (bodyLines.length === 0) return "";
-  lines.push(headerTitle, ...bodyLines);
-  return lines.join("\n");
+  return bulletLines.join("\n");
 }
 
 function collectStepIndices(snapshot: ThoughtSnapshot): number[] {
@@ -330,9 +308,17 @@ export class InlineTranslator {
       minStepIndex,
       maxSteps,
       summaryOnly: settings.mode === "summary",
+      skipFinalTurn: true,
       transcriptPathOverride: req.transcriptPath,
       artifactDirectoryPathOverride: req.artifactDirectoryPath,
     });
+
+    if (snapshot.skippedFinalTurn) {
+      if (typeof snapshot.latestStepIndex === "number" && Number.isFinite(snapshot.latestStepIndex)) {
+        this.setLastInjectedStepIndex(cid, snapshot.latestStepIndex);
+      }
+      return { ok: true, skipped: "final-turn" };
+    }
 
     const stepIndices = collectStepIndices(snapshot);
     if (stepIndices.length === 0) {

@@ -185,6 +185,8 @@ export interface ThoughtSnapshot {
   entries: ThoughtEntry[];
   turns: ThoughtTurn[];
   transcriptPath?: string;
+  skippedFinalTurn?: boolean;
+  latestStepIndex?: number;
   error?: string;
 }
 

@@ -121,6 +121,7 @@ export interface SnapshotOptions {
   minStepIndex?: number;
   latestTurnOnly?: boolean;
   summaryOnly?: boolean;
+  skipFinalTurn?: boolean;
   transcriptPathOverride?: string;
   artifactDirectoryPathOverride?: string;
 }
@@ -1044,6 +1045,7 @@ export class ThoughtTranslator {
       minStepIndex: options.minStepIndex,
       latestTurnOnly: options.latestTurnOnly,
       summaryOnly: options.summaryOnly,
+      skipFinalTurn: options.skipFinalTurn,
       transcriptPathOverride: options.transcriptPathOverride,
       artifactDirectoryPathOverride: options.artifactDirectoryPathOverride,
       bypassCache: false,
@@ -1057,6 +1059,7 @@ export class ThoughtTranslator {
       minStepIndex: options.minStepIndex,
       latestTurnOnly: options.latestTurnOnly,
       summaryOnly: options.summaryOnly,
+      skipFinalTurn: options.skipFinalTurn,
       transcriptPathOverride: options.transcriptPathOverride,
       artifactDirectoryPathOverride: options.artifactDirectoryPathOverride,
       bypassCache: true,
@@ -1071,6 +1074,7 @@ export class ThoughtTranslator {
       minStepIndex?: number;
       latestTurnOnly?: boolean;
       summaryOnly?: boolean;
+      skipFinalTurn?: boolean;
       transcriptPathOverride?: string;
       artifactDirectoryPathOverride?: string;
       bypassCache: boolean;
@@ -1140,6 +1144,24 @@ export class ThoughtTranslator {
         turns: [],
         transcriptPath,
       };
+    }
+
+    if (options.skipFinalTurn && scopedRows.length > 0) {
+      const latestRow = scopedRows[scopedRows.length - 1];
+      if (latestRow.toolCalls.length === 0) {
+        return {
+          conversationId: cid,
+          status: "empty",
+          totalSteps: 0,
+          totalTrajectoryItems: 0,
+          entries: [],
+          turns: [],
+          transcriptPath,
+          skippedFinalTurn: true,
+          latestStepIndex: latestRow.stepIndex,
+        };
+      }
+      scopedRows = scopedRows.filter((row) => row.toolCalls.length > 0);
     }
 
     const totalThinkingSteps = scopedRows.filter((row) => row.thinking.trim().length > 0).length;
