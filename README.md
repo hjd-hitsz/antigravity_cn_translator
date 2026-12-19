@@ -1,5 +1,15 @@
 # CN Translator (`antigravity-cn-translator`)
 
+> **Archived / No longer maintained**
+>
+> Development of this project has stopped and this repository is archived as read-only.
+>
+> **[Agy Powertools](https://github.com/WhiteBr1ck/agy-powertools)** already covers the core translation workflows this plugin was built for — including thinking/reasoning translation, step summary translation, and automatic new conversation title translation directly in the native Antigravity UI — so maintaining a separate plugin is no longer necessary.
+>
+> _Note on differences:_ Agy Powertools uses online free translation endpoints or custom AI APIs instead of this plugin's bundled offline local ONNX model (`weights/edge-en-zh`), and operates inline rather than providing a standalone MCP App panel for batch historical title translation and restore/lock management. Existing source code and GitHub Releases remain available as-is for reference.
+
+---
+
 Offline English → Chinese translator plugin for Antigravity. It translates **conversation titles** automatically and renders **live pure-Chinese translations of full execution & reasoning trajectories** (`PLANNER_RESPONSE.thinking`, `update_focus`, and tool call summaries) in the right-hand Side Panel (`aux_pane`) or full-page dashboard.
 
 - **Zero API keys / zero token cost**: local ONNX Marian-SSRU Edge translation model running on CPU.

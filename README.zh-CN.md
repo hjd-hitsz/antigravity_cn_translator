@@ -1,5 +1,15 @@
 # CN Translator (`antigravity-cn-translator`)
 
+> **已归档 / 停止维护**
+>
+> 本项目已停止开发，仓库已归档为只读状态。
+>
+> **[Agy Powertools](https://github.com/WhiteBr1ck/agy-powertools)** 已经覆盖了本插件的核心使用场景——包括在 Antigravity 原生界面内直接进行思维过程翻译、步骤摘要翻译，以及新会话标题自动翻译——因此不再需要继续单独开发和维护本插件。
+>
+> _差异说明：_ Agy Powertools 使用在线免费翻译接口或自定义 AI 模型接口，而非本插件内置的本地离线 ONNX 模型（`weights/edge-en-zh`）；其翻译直接内嵌于原生界面，不提供本插件独立的 MCP App 侧边栏面板、历史标题批量翻译及还原/锁定管理表。现有源代码与 GitHub Releases 仅作存档保留。
+
+---
+
 Antigravity 离线英译中插件：自动将英文**对话标题**翻译为中文，并在右侧边栏面板（`aux_pane`）或全页仪表盘中实时翻译**完整调用与推理轨迹**（`PLANNER_RESPONSE.thinking`、阶段聚焦 `update_focus` 与工具调用摘要）。
 
 - **完全离线、零 API Key、零 Token 成本**：本地 CPU ONNX Marian-SSRU Edge 翻译模型。
